@@ -480,6 +480,7 @@ export function buildKeyLightGizmoGroup(): THREE.Group {
 export interface CameraRigGizmoBundle {
   group: THREE.Group;
   bodyGroup: THREE.Group;
+  pickTarget: THREE.Group;
   frustumLines: THREE.LineSegments;
   focusPlane: THREE.Mesh;
   updateFrustum: (
@@ -496,48 +497,53 @@ export interface CameraRigGizmoBundle {
 export function buildCinemaCameraGizmoGroup(): CameraRigGizmoBundle {
   const group = new THREE.Group();
   group.name = 'CinemaCamera_Rig_Gizmo';
-  group.userData = { entityKind: 'camera' };
 
   const bodyGroup = new THREE.Group();
+  const pickTarget = new THREE.Group();
+  pickTarget.name = 'CinemaCamera_Body_PickTarget';
+  pickTarget.userData = { entityKind: 'camera' };
+
   const bodyMat = new THREE.MeshStandardMaterial({ color: 0x262930, roughness: 0.55, metalness: 0.2 });
   const accentMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.45 });
 
   // Cinema body
   const chassis = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.65, 1.15), bodyMat);
   chassis.userData = { entityKind: 'camera' };
-  bodyGroup.add(chassis);
+  pickTarget.add(chassis);
 
   // Top handle + tally bar
   const tally = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.1, 0.25), accentMat);
   tally.position.set(0, 0.42, -0.15);
   tally.userData = { entityKind: 'camera' };
-  bodyGroup.add(tally);
+  pickTarget.add(tally);
 
   // Matte box facing -Z (Three.js camera forward is -Z)
   const matteBox = new THREE.Mesh(new THREE.BoxGeometry(0.88, 0.58, 0.36), bodyMat);
   matteBox.position.set(0, 0, -0.78);
   matteBox.userData = { entityKind: 'camera' };
-  bodyGroup.add(matteBox);
+  pickTarget.add(matteBox);
 
   // Lens barrel
   const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.24, 0.38, 12), accentMat);
   barrel.rotation.x = Math.PI / 2;
   barrel.position.set(0, 0, -0.58);
   barrel.userData = { entityKind: 'camera' };
-  bodyGroup.add(barrel);
+  pickTarget.add(barrel);
 
+  bodyGroup.add(pickTarget);
   group.add(bodyGroup);
 
-  // Dynamic 3D FOV frustum wireframe (12 line segments = 24 vertices)
+  // Dynamic 3D FOV frustum wireframe (12 line segments = 24 vertices) — visual only, never blocks clicks
   const frustumGeo = new THREE.BufferGeometry();
   frustumGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(24 * 3), 3));
   const frustumLines = new THREE.LineSegments(
     frustumGeo,
     new THREE.LineBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.65 })
   );
+  frustumLines.raycast = () => {};
   bodyGroup.add(frustumLines);
 
-  // Translucent Focus-Plane slice
+  // Translucent Focus-Plane slice — visual only, never blocks clicks on actors/props inside frustum
   const focusPlane = new THREE.Mesh(
     new THREE.PlaneGeometry(1, 1),
     new THREE.MeshBasicMaterial({
@@ -548,6 +554,7 @@ export function buildCinemaCameraGizmoGroup(): CameraRigGizmoBundle {
       depthWrite: false,
     })
   );
+  focusPlane.raycast = () => {};
   bodyGroup.add(focusPlane);
 
   const updateFrustum = (
@@ -598,5 +605,5 @@ export function buildCinemaCameraGizmoGroup(): CameraRigGizmoBundle {
   };
 
   setLayerRecursive(group, 1);
-  return { group, bodyGroup, frustumLines, focusPlane, updateFrustum };
+  return { group, bodyGroup, pickTarget, frustumLines, focusPlane, updateFrustum };
 }

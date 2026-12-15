@@ -211,6 +211,7 @@ export class StageViewportEngine {
       new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.45 })
     );
     drop.name = 'Aim_DropLine';
+    drop.raycast = () => {};
     g.add(drop);
 
     setLayerRecursive(g, 1);
@@ -704,7 +705,7 @@ export class StageViewportEngine {
     this.raycaster.setFromCamera(ndc, this.dioramaCam);
 
     const pickables: THREE.Object3D[] = [
-      this.cameraGizmo.bodyGroup,
+      this.cameraGizmo.pickTarget,
       this.aimReticle,
       ...this.dollyPins,
       this.keyLightGizmo,

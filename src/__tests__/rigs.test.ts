@@ -1,4 +1,6 @@
+import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
+import { buildCinemaCameraGizmoGroup } from '../engine/props';
 import { buildDollyCurve, evaluateCameraRig, evaluateHandheldOffset } from '../engine/rigs';
 import { createStarterSnapshot } from '../state/store';
 
@@ -62,5 +64,24 @@ describe('Camera Rig Kinematics', () => {
       rollDeg: 0,
       tiltOffsetFt: 0,
     });
+  });
+
+  it('only picks the physical camera body on raycast, never the frustum wireframe or focus plane', () => {
+    const gizmo = buildCinemaCameraGizmoGroup();
+    gizmo.updateFrustum(35, 'full_frame', '2.39:1', 10);
+    gizmo.group.updateMatrixWorld(true);
+
+    const raycaster = new THREE.Raycaster();
+    raycaster.layers.enable(0);
+    raycaster.layers.enable(1);
+
+    // Ray aimed straight at camera body at origin -> hits pickTarget
+    raycaster.set(new THREE.Vector3(0, 5, 0), new THREE.Vector3(0, -1, 0));
+    expect(raycaster.intersectObject(gizmo.pickTarget, true).length).toBeGreaterThan(0);
+
+    // Ray aimed directly through the translucent focus plane at z = -10 (center of frustum) -> 0 hits
+    raycaster.set(new THREE.Vector3(0, 0, -5), new THREE.Vector3(0, 0, -1));
+    expect(raycaster.intersectObject(gizmo.pickTarget, true)).toHaveLength(0);
+    expect(raycaster.intersectObject(gizmo.bodyGroup, true)).toHaveLength(0);
   });
 });
