@@ -1,0 +1,1025 @@
+import * as THREE from 'three';
+import { useDirectorStore } from '../state/store';
+import type { AutomationLaneId, SelectedEntity } from '../types/scene';
+import {
+  ASPECT_RATIOS,
+  SENSOR_GATES,
+  focalLengthToVerticalFovDeg,
+} from '../engine/optics';
+import { buildDollyCurve, evaluateCameraRig } from '../engine/rigs';
+import {
+  buildActorGroup,
+  buildCinemaCameraGizmoGroup,
+  buildFloorGridGroup,
+  buildKeyLightGizmoGroup,
+  buildPropGroup,
+  buildRoomGroup,
+  setLayerRecursive,
+  type CameraRigGizmoBundle,
+  type RoomGroupBundle,
+} from '../engine/props';
+import { createDofShaderMaterial } from './dofShader';
+import { safeFileStem } from '../export/exportGlb';
+
+type DragTarget =
+  | { kind: 'camera'; lanes: AutomationLaneId[] }
+  | { kind: 'aim'; lanes: AutomationLaneId[] }
+  | { kind: 'keyLight' }
+  | { kind: 'actor'; id: string }
+  | { kind: 'prop'; id: string }
+  | { kind: 'dollyPin'; index: number };
+
+const WALL_NORMALS = {
+  north: { center: new THREE.Vector3(0, 7, -15), normal: new THREE.Vector3(0, 0, 1) },
+  south: { center: new THREE.Vector3(0, 7, 15), normal: new THREE.Vector3(0, 0, -1) },
+  west: { center: new THREE.Vector3(-15, 7, 0), normal: new THREE.Vector3(1, 0, 0) },
+  east: { center: new THREE.Vector3(15, 7, 0), normal: new THREE.Vector3(-1, 0, 0) },
+};
+
+export class StageViewportEngine {
+  private canvas: HTMLCanvasElement;
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+
+  private dioramaCam: THREE.PerspectiveCamera;
+  private cinemaCam: THREE.PerspectiveCamera;
+
+  private roomBundle: RoomGroupBundle;
+  private keyLight: THREE.SpotLight;
+  private keyLightTarget: THREE.Object3D;
+  private keyLightGizmo: THREE.Group;
+  private cameraGizmo: CameraRigGizmoBundle;
+  private aimReticle: THREE.Group;
+  private selectionRing: THREE.Mesh;
+  private dollyGroup: THREE.Group;
+  private dollyPins: THREE.Mesh[] = [];
+  private craneArmGroup: THREE.Group;
+
+  private actorMeshes = new Map<string, { sig: string; group: THREE.Group }>();
+  private propMeshes = new Map<string, { sig: string; group: THREE.Group }>();
+  private dollySig = '';
+
+  // Pass 2 DoF pipeline
+  private cinemaRT: THREE.WebGLRenderTarget | null = null;
+  private rtWidth = 0;
+  private rtHeight = 0;
+  private dofScene: THREE.Scene;
+  private dofCam: THREE.OrthographicCamera;
+  private dofMat: THREE.ShaderMaterial;
+
+  // Diorama orbit state
+  private orbitTarget = new THREE.Vector3(0, 2.8, -0.5);
+  private orbitSpherical = new THREE.Spherical(34, Math.PI * 0.34, Math.PI * 0.16);
+  private isOrbiting = false;
+  private isPanning = false;
+  private spaceDown = false;
+  private lastPointer = { x: 0, y: 0 };
+
+  // Direct stage dragging
+  private activeDrag: DragTarget | null = null;
+  private dragPlane = new THREE.Plane();
+  private dragOffset = new THREE.Vector3();
+  private dragStartY = 0;
+  private dragVertical = false;
+  private raycaster = new THREE.Raycaster();
+
+  private splitRatio = 0.5;
+  private rafId = 0;
+  private lastFrameMs = performance.now();
+  private disposed = false;
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      preserveDrawingBuffer: true,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.0;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x16181c);
+
+    // Balanced studio clay lighting (Layer 0)
+    const hemi = new THREE.HemisphereLight(0xf7f2ea, 0x6f675e, 1.15);
+    this.scene.add(hemi);
+
+    const fillDir = new THREE.DirectionalLight(0xeef2f7, 0.45);
+    fillDir.position.set(-10, 11, -8);
+    this.scene.add(fillDir);
+
+    // Draggable Key Light
+    this.keyLight = new THREE.SpotLight(0xfff4e0, 2.4, 55, Math.PI * 0.42, 0.55, 0.5);
+    this.keyLight.castShadow = true;
+    this.keyLight.shadow.mapSize.set(2048, 2048);
+    this.keyLight.shadow.bias = -0.0004;
+    this.keyLight.shadow.camera.near = 1;
+    this.keyLight.shadow.camera.far = 48;
+    this.keyLightTarget = new THREE.Object3D();
+    this.scene.add(this.keyLight);
+    this.scene.add(this.keyLightTarget);
+    this.keyLight.target = this.keyLightTarget;
+
+    // 30x30x14 Room
+    this.roomBundle = buildRoomGroup();
+    this.scene.add(this.roomBundle.group);
+
+    // Layer 1 Diorama helpers
+    this.scene.add(buildFloorGridGroup());
+    this.keyLightGizmo = buildKeyLightGizmoGroup();
+    this.scene.add(this.keyLightGizmo);
+
+    this.cameraGizmo = buildCinemaCameraGizmoGroup();
+    this.scene.add(this.cameraGizmo.group);
+
+    this.aimReticle = this.buildAimReticle();
+    this.scene.add(this.aimReticle);
+
+    this.selectionRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.95, 1.15, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0xf59e0b,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.9,
+      })
+    );
+    this.selectionRing.rotation.x = -Math.PI / 2;
+    this.selectionRing.position.y = 0.05;
+    this.selectionRing.visible = false;
+    this.selectionRing.layers.set(1);
+    this.scene.add(this.selectionRing);
+
+    this.dollyGroup = new THREE.Group();
+    this.dollyGroup.name = 'DollyTrack_Gizmo';
+    this.scene.add(this.dollyGroup);
+
+    this.craneArmGroup = this.buildCraneGizmo();
+    this.scene.add(this.craneArmGroup);
+
+    // Cameras
+    this.dioramaCam = new THREE.PerspectiveCamera(45, 1, 0.5, 220);
+    this.dioramaCam.layers.enable(0);
+    this.dioramaCam.layers.enable(1);
+    this.updateDioramaCameraTransform();
+
+    this.cinemaCam = new THREE.PerspectiveCamera(37, 16 / 9, 0.25, 120);
+    this.cinemaCam.layers.set(0);
+
+    // DoF fullscreen post pass
+    this.dofScene = new THREE.Scene();
+    this.dofCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this.dofMat = createDofShaderMaterial();
+    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.dofMat);
+    this.dofScene.add(quad);
+
+    this.attachEvents();
+    this.resize();
+    this.loop();
+  }
+
+  private buildAimReticle(): THREE.Group {
+    const g = new THREE.Group();
+    g.name = 'AimTarget_Reticle';
+    g.userData = { entityKind: 'aim' };
+
+    const mat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+    const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), mat);
+    core.userData = { entityKind: 'aim' };
+    g.add(core);
+
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(0.55, 0.04, 8, 24),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.75 })
+    );
+    ring.rotation.x = Math.PI / 2;
+    ring.userData = { entityKind: 'aim' };
+    g.add(ring);
+
+    // Vertical drop line to floor
+    const lineGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0, -1, 0),
+    ]);
+    const drop = new THREE.Line(
+      lineGeo,
+      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.45 })
+    );
+    drop.name = 'Aim_DropLine';
+    g.add(drop);
+
+    setLayerRecursive(g, 1);
+    return g;
+  }
+
+  private buildCraneGizmo(): THREE.Group {
+    const g = new THREE.Group();
+    g.name = 'Crane_Gizmo';
+    const mat = new THREE.MeshStandardMaterial({ color: 0x525866, roughness: 0.65 });
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.1, 0.4, 14), mat);
+    base.name = 'Crane_Base';
+    base.position.y = 0.2;
+    g.add(base);
+
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 2.0, 10), mat);
+    post.name = 'Crane_Post';
+    post.position.y = 1.0;
+    g.add(post);
+
+    const armGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, 2, 0),
+      new THREE.Vector3(0, 5, 5),
+    ]);
+    const armLine = new THREE.Line(
+      armGeo,
+      new THREE.LineBasicMaterial({ color: 0xf59e0b })
+    );
+    armLine.name = 'Crane_ArmLine';
+    g.add(armLine);
+
+    g.visible = false;
+    setLayerRecursive(g, 1);
+    return g;
+  }
+
+  public setSplitRatio(ratio: number): void {
+    this.splitRatio = Math.max(0.25, Math.min(0.75, ratio));
+  }
+
+  public resize(): void {
+    const parent = this.canvas.parentElement;
+    if (!parent) return;
+    const w = Math.max(1, parent.clientWidth);
+    const h = Math.max(1, parent.clientHeight);
+    this.renderer.setSize(w, h, false);
+  }
+
+  private ensureCinemaRenderTarget(pixelW: number, pixelH: number): void {
+    const w = Math.max(16, Math.round(pixelW));
+    const h = Math.max(16, Math.round(pixelH));
+    if (this.cinemaRT && this.rtWidth === w && this.rtHeight === h) return;
+
+    if (this.cinemaRT) {
+      this.cinemaRT.depthTexture?.dispose();
+      this.cinemaRT.dispose();
+    }
+
+    const depthTexture = new THREE.DepthTexture(w, h);
+    depthTexture.format = THREE.DepthFormat;
+    depthTexture.type = THREE.UnsignedIntType;
+
+    this.cinemaRT = new THREE.WebGLRenderTarget(w, h, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.HalfFloatType,
+      depthBuffer: true,
+      depthTexture,
+    });
+    this.rtWidth = w;
+    this.rtHeight = h;
+  }
+
+  private updateDioramaCameraTransform(): void {
+    const pos = new THREE.Vector3().setFromSpherical(this.orbitSpherical).add(this.orbitTarget);
+    this.dioramaCam.position.copy(pos);
+    this.dioramaCam.lookAt(this.orbitTarget);
+  }
+
+  private syncSceneWithStore(): void {
+    const state = useDirectorStore.getState();
+
+    // Sync Actors
+    const activeActorIds = new Set<string>();
+    state.actors.forEach((actor, idx) => {
+      activeActorIds.add(actor.id);
+      const sig = `${actor.pose}:${actor.label}:${idx}`;
+      const existing = this.actorMeshes.get(actor.id);
+      if (!existing || existing.sig !== sig) {
+        if (existing) this.scene.remove(existing.group);
+        const group = buildActorGroup(actor, idx);
+        this.scene.add(group);
+        this.actorMeshes.set(actor.id, { sig, group });
+      }
+      const entry = this.actorMeshes.get(actor.id)!;
+      entry.group.position.set(actor.position.x, actor.position.y, actor.position.z);
+      entry.group.rotation.y = actor.rotationY;
+    });
+    for (const [id, entry] of this.actorMeshes) {
+      if (!activeActorIds.has(id)) {
+        this.scene.remove(entry.group);
+        this.actorMeshes.delete(id);
+      }
+    }
+
+    // Sync Props
+    const activePropIds = new Set<string>();
+    state.props.forEach((prop) => {
+      activePropIds.add(prop.id);
+      const sig = `${prop.kind}:${prop.seed}`;
+      const existing = this.propMeshes.get(prop.id);
+      if (!existing || existing.sig !== sig) {
+        if (existing) this.scene.remove(existing.group);
+        const group = buildPropGroup(prop);
+        this.scene.add(group);
+        this.propMeshes.set(prop.id, { sig, group });
+      }
+      const entry = this.propMeshes.get(prop.id)!;
+      entry.group.position.set(prop.position.x, prop.position.y, prop.position.z);
+      entry.group.rotation.y = prop.rotationY;
+      entry.group.scale.setScalar(prop.scale);
+    });
+    for (const [id, entry] of this.propMeshes) {
+      if (!activePropIds.has(id)) {
+        this.scene.remove(entry.group);
+        this.propMeshes.delete(id);
+      }
+    }
+
+    // Sync Key Light
+    const kl = state.keyLight;
+    this.keyLight.visible = kl.enabled;
+    this.keyLight.intensity = kl.enabled ? kl.intensity * 18 : 0;
+    this.keyLight.castShadow = kl.castShadow;
+    this.keyLight.position.set(kl.position.x, kl.position.y, kl.position.z);
+    this.keyLightTarget.position.set(kl.target.x, kl.target.y, kl.target.z);
+
+    this.keyLightGizmo.position.set(kl.position.x, 0, kl.position.z);
+    const pole = this.keyLightGizmo.getObjectByName('KeyLight_Pole');
+    const head = this.keyLightGizmo.getObjectByName('KeyLight_Head');
+    if (pole) {
+      pole.scale.set(1, Math.max(0.5, kl.position.y), 1);
+      pole.position.y = kl.position.y / 2;
+    }
+    if (head) {
+      head.position.set(0, kl.position.y, 0);
+      head.lookAt(kl.target.x, kl.target.y, kl.target.z);
+    }
+
+    // Sync Dolly Track visual
+    const dollySig = JSON.stringify({
+      pts: state.rig.dolly.points,
+      closed: state.rig.dolly.closed,
+      visible: state.rig.mode === 'dolly',
+    });
+    if (dollySig !== this.dollySig) {
+      this.dollySig = dollySig;
+      this.rebuildDollyVisual(state.rig.dolly.points, state.rig.dolly.closed, state.rig.mode === 'dolly');
+    }
+
+    // Evaluate Cinema Camera Rig
+    const evaluated = evaluateCameraRig(state.rig, state.timeline.currentTime);
+    const vFov = focalLengthToVerticalFovDeg(state.optics.focalLengthMm, state.optics.sensor);
+    this.cinemaCam.fov = vFov;
+    this.cinemaCam.position.copy(evaluated.position);
+    this.cinemaCam.quaternion.copy(evaluated.quaternion);
+    this.cinemaCam.updateProjectionMatrix();
+
+    const effectiveFocusFt = state.optics.autoFocusAim
+      ? Math.max(1.0, evaluated.focusDistToAimFt)
+      : state.optics.focusDistanceFt;
+
+    // Update Camera Rig Gizmo + Frustum + Focus Plane
+    this.cameraGizmo.bodyGroup.position.copy(evaluated.position);
+    this.cameraGizmo.bodyGroup.quaternion.copy(evaluated.quaternion);
+    this.cameraGizmo.updateFrustum(
+      state.optics.focalLengthMm,
+      state.optics.sensor,
+      state.optics.aspectRatio,
+      effectiveFocusFt
+    );
+
+    // Update Aim Reticle
+    this.aimReticle.position.copy(evaluated.target);
+    const drop = this.aimReticle.getObjectByName('Aim_DropLine') as THREE.Line | undefined;
+    if (drop) {
+      const posAttr = drop.geometry.getAttribute('position') as THREE.BufferAttribute;
+      posAttr.setXYZ(1, 0, -evaluated.target.y, 0);
+      posAttr.needsUpdate = true;
+    }
+
+    // Update Crane Gizmo
+    if (state.rig.mode === 'crane') {
+      this.craneArmGroup.visible = true;
+      const base = this.craneArmGroup.getObjectByName('Crane_Base');
+      const post = this.craneArmGroup.getObjectByName('Crane_Post');
+      const arm = this.craneArmGroup.getObjectByName('Crane_ArmLine') as THREE.Line | undefined;
+      if (base) base.position.set(state.rig.crane.baseX, 0.2, state.rig.crane.baseZ);
+      if (post) post.position.set(state.rig.crane.baseX, 1.0, state.rig.crane.baseZ);
+      if (arm) {
+        const attr = arm.geometry.getAttribute('position') as THREE.BufferAttribute;
+        attr.setXYZ(0, state.rig.crane.baseX, 2.0, state.rig.crane.baseZ);
+        attr.setXYZ(1, evaluated.position.x, evaluated.position.y, evaluated.position.z);
+        attr.needsUpdate = true;
+      }
+    } else {
+      this.craneArmGroup.visible = false;
+    }
+
+    // Update Selection Ring
+    this.updateSelectionRing(state.selected, evaluated.position);
+  }
+
+  private rebuildDollyVisual(
+    points: Array<{ x: number; y: number; z: number }>,
+    closed: boolean,
+    visible: boolean
+  ): void {
+    while (this.dollyGroup.children.length > 0) {
+      this.dollyGroup.remove(this.dollyGroup.children[0]);
+    }
+    this.dollyPins = [];
+    this.dollyGroup.visible = visible;
+    if (!visible) return;
+
+    const curve = buildDollyCurve(points, closed);
+    if (curve) {
+      const railGeo = new THREE.TubeGeometry(curve, 64, 0.08, 8, closed);
+      const railMesh = new THREE.Mesh(
+        railGeo,
+        new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.4 })
+      );
+      this.dollyGroup.add(railMesh);
+    }
+
+    points.forEach((pt, idx) => {
+      const pin = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.32, 0.36, 0.45, 14),
+        new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
+      );
+      pin.position.set(pt.x, 0.23, pt.z);
+      pin.userData = { entityKind: 'dollyPin', dollyIndex: idx };
+      this.dollyGroup.add(pin);
+      this.dollyPins.push(pin);
+    });
+
+    setLayerRecursive(this.dollyGroup, 1);
+  }
+
+  private updateSelectionRing(selected: SelectedEntity, camPos: THREE.Vector3): void {
+    if (!selected) {
+      this.selectionRing.visible = false;
+      return;
+    }
+    const state = useDirectorStore.getState();
+    let targetPos: { x: number; z: number } | null = null;
+    if (selected.kind === 'camera') targetPos = { x: camPos.x, z: camPos.z };
+    else if (selected.kind === 'aim') targetPos = { x: state.rig.aimTarget.x, z: state.rig.aimTarget.z };
+    else if (selected.kind === 'keyLight') targetPos = { x: state.keyLight.position.x, z: state.keyLight.position.z };
+    else if (selected.kind === 'actor') {
+      const a = state.actors.find((x) => x.id === selected.id);
+      if (a) targetPos = { x: a.position.x, z: a.position.z };
+    } else if (selected.kind === 'prop') {
+      const p = state.props.find((x) => x.id === selected.id);
+      if (p) targetPos = { x: p.position.x, z: p.position.z };
+    } else if (selected.kind === 'dollyPin') {
+      const pt = state.rig.dolly.points[selected.index];
+      if (pt) targetPos = { x: pt.x, z: pt.z };
+    }
+
+    if (targetPos) {
+      this.selectionRing.visible = true;
+      this.selectionRing.position.set(targetPos.x, 0.05, targetPos.z);
+    } else {
+      this.selectionRing.visible = false;
+    }
+  }
+
+  private applyAutoCutawayWalls(): void {
+    const camPos = this.dioramaCam.position;
+    const temp = new THREE.Vector3();
+    (['north', 'south', 'west', 'east'] as const).forEach((key) => {
+      const info = WALL_NORMALS[key];
+      temp.subVectors(camPos, info.center);
+      const visible = temp.dot(info.normal) >= 0.05;
+      this.roomBundle.walls[key].visible = visible;
+    });
+    this.roomBundle.ceiling.visible = false;
+  }
+
+  private showAllWallsSolid(): void {
+    this.roomBundle.walls.north.visible = true;
+    this.roomBundle.walls.south.visible = true;
+    this.roomBundle.walls.east.visible = true;
+    this.roomBundle.walls.west.visible = true;
+    this.roomBundle.ceiling.visible = true;
+  }
+
+  private loop = (): void => {
+    if (this.disposed) return;
+    this.rafId = requestAnimationFrame(this.loop);
+
+    const now = performance.now();
+    const dt = Math.min(0.1, (now - this.lastFrameMs) / 1000);
+    this.lastFrameMs = now;
+
+    const store = useDirectorStore.getState();
+    if (store.timeline.playing) {
+      store.advanceTimeline(dt);
+    }
+
+    this.syncSceneWithStore();
+    this.renderFrame();
+  };
+
+  private renderFrame(): void {
+    const width = this.canvas.clientWidth;
+    const height = this.canvas.clientHeight;
+    if (width <= 0 || height <= 0) return;
+
+    const leftW = Math.floor(width * this.splitRatio);
+    const rightW = width - leftW;
+    const dpr = this.renderer.getPixelRatio();
+
+    // --- PASS 1: LEFT STAGE DIORAMA ---
+    this.dioramaCam.aspect = Math.max(0.1, leftW / height);
+    this.dioramaCam.updateProjectionMatrix();
+    this.applyAutoCutawayWalls();
+
+    this.renderer.setRenderTarget(null);
+    this.renderer.setScissorTest(true);
+    this.renderer.setViewport(0, 0, leftW, height);
+    this.renderer.setScissor(0, 0, leftW, height);
+    this.renderer.render(this.scene, this.dioramaCam);
+
+    // --- PASS 2: RIGHT ALWAYS-ON CINEMA MONITOR (CoC DoF) ---
+    this.showAllWallsSolid();
+    const state = useDirectorStore.getState();
+    const evaluated = evaluateCameraRig(state.rig, state.timeline.currentTime);
+    const effectiveFocusFt = state.optics.autoFocusAim
+      ? Math.max(1.0, evaluated.focusDistToAimFt)
+      : state.optics.focusDistanceFt;
+
+    this.cinemaCam.aspect = Math.max(0.1, rightW / height);
+    this.cinemaCam.updateProjectionMatrix();
+
+    const rtW = Math.max(16, Math.round(rightW * dpr));
+    const rtH = Math.max(16, Math.round(height * dpr));
+    this.ensureCinemaRenderTarget(rtW, rtH);
+
+    if (this.cinemaRT) {
+      // Render clean scene into offscreen RT (scissor MUST be off!)
+      this.renderer.setScissorTest(false);
+      this.renderer.setRenderTarget(this.cinemaRT);
+      this.renderer.setViewport(0, 0, rtW, rtH);
+      this.renderer.render(this.scene, this.cinemaCam);
+
+      // Run Physical CoC DoF shader onto right viewport rect
+      this.dofMat.uniforms.tColor.value = this.cinemaRT.texture;
+      this.dofMat.uniforms.tDepth.value = this.cinemaRT.depthTexture;
+      this.dofMat.uniforms.uNear.value = this.cinemaCam.near;
+      this.dofMat.uniforms.uFar.value = this.cinemaCam.far;
+      this.dofMat.uniforms.uFocalLengthMm.value = state.optics.focalLengthMm;
+      this.dofMat.uniforms.uTStop.value = state.optics.tStop;
+      this.dofMat.uniforms.uFocusDistanceFt.value = effectiveFocusFt;
+      this.dofMat.uniforms.uSensorHeightMm.value = SENSOR_GATES[state.optics.sensor].heightMm;
+      this.dofMat.uniforms.uResolution.value.set(rtW, rtH);
+      this.dofMat.uniforms.uDofEnabled.value = state.optics.dofEnabled ? 1.0 : 0.0;
+      this.dofMat.uniforms.uFocusPeaking.value = state.optics.focusPeaking ? 1.0 : 0.0;
+
+      this.renderer.setRenderTarget(null);
+      this.renderer.setScissorTest(true);
+      this.renderer.setViewport(leftW, 0, rightW, height);
+      this.renderer.setScissor(leftW, 0, rightW, height);
+      this.renderer.render(this.dofScene, this.dofCam);
+    }
+
+    this.renderer.setScissorTest(false);
+  }
+
+  /**
+   * Captures the live right-hand cinema monitor as a PNG download with optional aspect matte burn-in.
+   */
+  public captureMonitorPng(includeFramelines = true): void {
+    this.renderFrame();
+    const width = this.canvas.width;
+    const height = this.canvas.height;
+    const leftPx = Math.floor(width * this.splitRatio);
+    const rightPx = width - leftPx;
+
+    const out = document.createElement('canvas');
+    out.width = rightPx;
+    out.height = height;
+    const ctx = out.getContext('2d');
+    if (!ctx) return;
+
+    ctx.drawImage(this.canvas, leftPx, 0, rightPx, height, 0, 0, rightPx, height);
+
+    if (includeFramelines) {
+      const state = useDirectorStore.getState();
+      const targetAspect = ASPECT_RATIOS[state.optics.aspectRatio];
+      const canvasAspect = rightPx / height;
+      ctx.fillStyle = 'rgba(0,0,0,0.92)';
+      if (canvasAspect < targetAspect) {
+        const frameH = rightPx / targetAspect;
+        const barH = (height - frameH) / 2;
+        ctx.fillRect(0, 0, rightPx, barH);
+        ctx.fillRect(0, height - barH, rightPx, barH);
+      } else {
+        const frameW = height * targetAspect;
+        const barW = (rightPx - frameW) / 2;
+        ctx.fillRect(0, 0, barW, height);
+        ctx.fillRect(rightPx - barW, 0, barW, height);
+      }
+      // Subtle telemetry stamp
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.font = `600 ${Math.max(12, Math.round(height * 0.022))}px monospace`;
+      const gate = SENSOR_GATES[state.optics.sensor].shortLabel;
+      const stamp = `${state.takeName}  |  ${Math.round(state.optics.focalLengthMm)}mm  T${state.optics.tStop.toFixed(1)}  ${state.optics.focusDistanceFt.toFixed(1)}ft  ${gate}  ${state.optics.aspectRatio}`;
+      ctx.fillText(stamp, 18, height - 16);
+    }
+
+    const url = out.toDataURL('image/png');
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${safeFileStem(useDirectorStore.getState().takeName)}_still.png`;
+    a.click();
+  }
+
+  // --- Pointer & Keyboard Interaction ---
+
+  private getPointerPane(clientX: number, clientY: number): {
+    pane: 'left' | 'right';
+    ndc: THREE.Vector2;
+  } {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    const splitX = rect.width * this.splitRatio;
+
+    if (x < splitX) {
+      const ndcX = (x / Math.max(1, splitX)) * 2 - 1;
+      const ndcY = -(y / Math.max(1, rect.height)) * 2 + 1;
+      return { pane: 'left', ndc: new THREE.Vector2(ndcX, ndcY) };
+    } else {
+      const rx = x - splitX;
+      const rw = Math.max(1, rect.width - splitX);
+      const ndcX = (rx / rw) * 2 - 1;
+      const ndcY = -(y / Math.max(1, rect.height)) * 2 + 1;
+      return { pane: 'right', ndc: new THREE.Vector2(ndcX, ndcY) };
+    }
+  }
+
+  private findEntityRoot(obj: THREE.Object3D | null): THREE.Object3D | null {
+    let cur = obj;
+    while (cur) {
+      if (cur.userData && cur.userData.entityKind) return cur;
+      cur = cur.parent;
+    }
+    return null;
+  }
+
+  private onPointerDown = (e: PointerEvent): void => {
+    const { pane, ndc } = this.getPointerPane(e.clientX, e.clientY);
+    this.lastPointer = { x: e.clientX, y: e.clientY };
+
+    if (pane === 'right') {
+      const store = useDirectorStore.getState();
+      if (store.clickToFocusMode || e.altKey) {
+        this.performMonitorClickToFocus(ndc);
+      }
+      return;
+    }
+
+    // Left diorama viewport
+    if (e.button === 2 || (e.button === 0 && this.spaceDown)) {
+      this.isOrbiting = true;
+      this.canvas.setPointerCapture(e.pointerId);
+      return;
+    }
+    if (e.button === 1) {
+      this.isPanning = true;
+      this.canvas.setPointerCapture(e.pointerId);
+      return;
+    }
+    if (e.button !== 0) return;
+
+    this.raycaster.layers.enable(0);
+    this.raycaster.layers.enable(1);
+    this.raycaster.setFromCamera(ndc, this.dioramaCam);
+
+    const pickables: THREE.Object3D[] = [
+      this.cameraGizmo.bodyGroup,
+      this.aimReticle,
+      ...this.dollyPins,
+      this.keyLightGizmo,
+      ...Array.from(this.actorMeshes.values()).map((x) => x.group),
+      ...Array.from(this.propMeshes.values()).map((x) => x.group),
+    ];
+
+    const hits = this.raycaster.intersectObjects(pickables, true);
+    if (hits.length === 0) {
+      useDirectorStore.getState().setSelected(null);
+      return;
+    }
+
+    const root = this.findEntityRoot(hits[0].object);
+    if (!root) return;
+
+    const kind = root.userData.entityKind as string;
+    const store = useDirectorStore.getState();
+    this.dragVertical = e.shiftKey;
+
+    if (kind === 'camera') {
+      store.setSelected({ kind: 'camera' });
+      const lanes: AutomationLaneId[] =
+        store.rig.mode === 'dolly'
+          ? ['rig.dollyU', 'rig.height']
+          : ['rig.posX', 'rig.posZ', 'rig.height'];
+      store.beginGesture(lanes);
+      this.activeDrag = { kind: 'camera', lanes };
+      this.setupDragPlane(this.cameraGizmo.bodyGroup.position, hits[0].point);
+    } else if (kind === 'aim') {
+      store.setSelected({ kind: 'aim' });
+      const lanes: AutomationLaneId[] = ['aim.x', 'aim.y', 'aim.z'];
+      store.beginGesture(lanes);
+      this.activeDrag = { kind: 'aim', lanes };
+      this.setupDragPlane(this.aimReticle.position, hits[0].point);
+    } else if (kind === 'keyLight') {
+      store.setSelected({ kind: 'keyLight' });
+      this.activeDrag = { kind: 'keyLight' };
+      const klPos = new THREE.Vector3(
+        store.keyLight.position.x,
+        this.dragVertical ? store.keyLight.position.y : 0,
+        store.keyLight.position.z
+      );
+      this.setupDragPlane(klPos, hits[0].point);
+    } else if (kind === 'dollyPin') {
+      const idx = root.userData.dollyIndex as number;
+      store.setSelected({ kind: 'dollyPin', index: idx });
+      this.activeDrag = { kind: 'dollyPin', index: idx };
+      this.setupDragPlane(root.position, hits[0].point);
+    } else if (kind === 'actor') {
+      const id = root.userData.entityId as string;
+      store.setSelected({ kind: 'actor', id });
+      this.activeDrag = { kind: 'actor', id };
+      this.setupDragPlane(root.position, hits[0].point);
+    } else if (kind === 'prop') {
+      const id = root.userData.entityId as string;
+      store.setSelected({ kind: 'prop', id });
+      this.activeDrag = { kind: 'prop', id };
+      this.setupDragPlane(root.position, hits[0].point);
+    }
+
+    this.canvas.setPointerCapture(e.pointerId);
+  };
+
+  private setupDragPlane(entityPos: THREE.Vector3, hitPoint: THREE.Vector3): void {
+    this.dragStartY = entityPos.y;
+    if (this.dragVertical) {
+      const camDir = new THREE.Vector3();
+      this.dioramaCam.getWorldDirection(camDir);
+      camDir.y = 0;
+      if (camDir.lengthSq() < 1e-4) camDir.set(0, 0, 1);
+      camDir.normalize();
+      this.dragPlane.setFromNormalAndCoplanarPoint(camDir, entityPos);
+    } else {
+      this.dragPlane.setFromNormalAndCoplanarPoint(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, entityPos.y, 0));
+    }
+    const planeHit = new THREE.Vector3();
+    if (this.raycaster.ray.intersectPlane(this.dragPlane, planeHit)) {
+      this.dragOffset.subVectors(entityPos, planeHit);
+    } else {
+      this.dragOffset.subVectors(entityPos, hitPoint);
+    }
+  }
+
+  private performMonitorClickToFocus(ndc: THREE.Vector2): void {
+    this.raycaster.layers.set(0);
+    this.raycaster.setFromCamera(ndc, this.cinemaCam);
+    const targets: THREE.Object3D[] = [
+      this.roomBundle.group,
+      ...Array.from(this.actorMeshes.values()).map((x) => x.group),
+      ...Array.from(this.propMeshes.values()).map((x) => x.group),
+    ];
+    const hits = this.raycaster.intersectObjects(targets, true);
+    if (hits.length > 0) {
+      const distFt = Math.max(1.0, Math.min(50, hits[0].distance));
+      const store = useDirectorStore.getState();
+      store.beginGesture(['lens.focusDistanceFt']);
+      store.setFocusDistanceFt(Number(distFt.toFixed(2)));
+      setTimeout(() => useDirectorStore.getState().endGesture(['lens.focusDistanceFt']), 60);
+    }
+  }
+
+  private onPointerMove = (e: PointerEvent): void => {
+    const dx = e.clientX - this.lastPointer.x;
+    const dy = e.clientY - this.lastPointer.y;
+    this.lastPointer = { x: e.clientX, y: e.clientY };
+
+    if (this.isOrbiting) {
+      this.orbitSpherical.theta -= dx * 0.007;
+      this.orbitSpherical.phi = Math.max(
+        0.15,
+        Math.min(Math.PI * 0.48, this.orbitSpherical.phi - dy * 0.007)
+      );
+      this.updateDioramaCameraTransform();
+      return;
+    }
+
+    if (this.isPanning) {
+      const right = new THREE.Vector3();
+      const fwd = new THREE.Vector3();
+      this.dioramaCam.getWorldDirection(fwd);
+      right.crossVectors(fwd, new THREE.Vector3(0, 1, 0)).normalize();
+      fwd.y = 0;
+      fwd.normalize();
+      const panSpeed = this.orbitSpherical.radius * 0.0014;
+      this.orbitTarget.addScaledVector(right, -dx * panSpeed);
+      this.orbitTarget.addScaledVector(fwd, dy * panSpeed);
+      this.orbitTarget.x = Math.max(-14, Math.min(14, this.orbitTarget.x));
+      this.orbitTarget.z = Math.max(-14, Math.min(14, this.orbitTarget.z));
+      this.updateDioramaCameraTransform();
+      return;
+    }
+
+    if (!this.activeDrag) return;
+
+    const { ndc } = this.getPointerPane(e.clientX, e.clientY);
+    this.raycaster.setFromCamera(ndc, this.dioramaCam);
+    const hit = new THREE.Vector3();
+    if (!this.raycaster.ray.intersectPlane(this.dragPlane, hit)) return;
+    hit.add(this.dragOffset);
+
+    const store = useDirectorStore.getState();
+    switch (this.activeDrag.kind) {
+      case 'camera': {
+        if (store.rig.mode === 'dolly' && !this.dragVertical) {
+          // Project dragged floor point onto closest dolly curve parameter u
+          const curve = buildDollyCurve(store.rig.dolly.points, store.rig.dolly.closed);
+          if (curve) {
+            let bestU = store.rig.dolly.progress;
+            let bestDist = Infinity;
+            const steps = 60;
+            for (let i = 0; i <= steps; i++) {
+              const u = i / steps;
+              const p = curve.getPointAt(u);
+              const d = (p.x - hit.x) ** 2 + (p.z - hit.z) ** 2;
+              if (d < bestDist) {
+                bestDist = d;
+                bestU = u;
+              }
+            }
+            store.setDollyProgress(bestU);
+          }
+        } else {
+          store.updateRigPosition({
+            x: this.dragVertical ? store.rig.position.x : hit.x,
+            y: this.dragVertical ? hit.y : this.dragStartY,
+            z: this.dragVertical ? store.rig.position.z : hit.z,
+          });
+        }
+        break;
+      }
+      case 'aim': {
+        store.updateAimTarget({
+          x: this.dragVertical ? store.rig.aimTarget.x : hit.x,
+          y: this.dragVertical ? hit.y : this.dragStartY,
+          z: this.dragVertical ? store.rig.aimTarget.z : hit.z,
+        });
+        break;
+      }
+      case 'keyLight': {
+        store.updateKeyLight({
+          position: {
+            x: this.dragVertical ? store.keyLight.position.x : hit.x,
+            y: this.dragVertical ? hit.y : store.keyLight.position.y,
+            z: this.dragVertical ? store.keyLight.position.z : hit.z,
+          },
+        });
+        break;
+      }
+      case 'dollyPin': {
+        store.updateDollyPoint(this.activeDrag.index, { x: hit.x, y: 0, z: hit.z });
+        break;
+      }
+      case 'actor': {
+        store.updateActor(this.activeDrag.id, { position: { x: hit.x, y: 0, z: hit.z } });
+        break;
+      }
+      case 'prop': {
+        store.updateProp(this.activeDrag.id, { position: { x: hit.x, y: 0, z: hit.z } });
+        break;
+      }
+    }
+  };
+
+  private onPointerUp = (e: PointerEvent): void => {
+    this.isOrbiting = false;
+    this.isPanning = false;
+    if (this.activeDrag) {
+      if (this.activeDrag.kind === 'camera' || this.activeDrag.kind === 'aim') {
+        useDirectorStore.getState().endGesture(this.activeDrag.lanes);
+      }
+      this.activeDrag = null;
+    }
+    if (this.canvas.hasPointerCapture(e.pointerId)) {
+      this.canvas.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  private onWheel = (e: WheelEvent): void => {
+    const { pane } = this.getPointerPane(e.clientX, e.clientY);
+    if (pane !== 'left') return;
+    e.preventDefault();
+    this.orbitSpherical.radius = Math.max(
+      10,
+      Math.min(68, this.orbitSpherical.radius + e.deltaY * 0.03)
+    );
+    this.updateDioramaCameraTransform();
+  };
+
+  private onContextMenu = (e: MouseEvent): void => {
+    e.preventDefault();
+  };
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+      return;
+    }
+
+    if (e.code === 'Space') {
+      this.spaceDown = true;
+      if (!e.repeat) {
+        e.preventDefault();
+        useDirectorStore.getState().togglePlay();
+      }
+      return;
+    }
+
+    const store = useDirectorStore.getState();
+    const sel = store.selected;
+
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      store.duplicateSelected();
+      return;
+    }
+
+    if (e.key === 'Backspace' || e.key === 'Delete') {
+      store.deleteSelected();
+      return;
+    }
+
+    if (e.key.toLowerCase() === 'r' && sel?.kind === 'actor') {
+      store.toggleActorPose(sel.id);
+      return;
+    }
+
+    if (e.key.toLowerCase() === 'q' || e.key.toLowerCase() === 'e') {
+      const step = (e.key.toLowerCase() === 'q' ? 1 : -1) * (Math.PI / 12);
+      if (sel?.kind === 'actor') {
+        const a = store.actors.find((x) => x.id === sel.id);
+        if (a) store.updateActor(a.id, { rotationY: a.rotationY + step });
+      } else if (sel?.kind === 'prop') {
+        const p = store.props.find((x) => x.id === sel.id);
+        if (p) store.updateProp(p.id, { rotationY: p.rotationY + step });
+      }
+    }
+  };
+
+  private onKeyUp = (e: KeyboardEvent): void => {
+    if (e.code === 'Space') {
+      this.spaceDown = false;
+    }
+  };
+
+  private onResize = (): void => {
+    this.resize();
+  };
+
+  private attachEvents(): void {
+    this.canvas.addEventListener('pointerdown', this.onPointerDown);
+    window.addEventListener('pointermove', this.onPointerMove);
+    window.addEventListener('pointerup', this.onPointerUp);
+    this.canvas.addEventListener('wheel', this.onWheel, { passive: false });
+    this.canvas.addEventListener('contextmenu', this.onContextMenu);
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('resize', this.onResize);
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.rafId);
+    this.canvas.removeEventListener('pointerdown', this.onPointerDown);
+    window.removeEventListener('pointermove', this.onPointerMove);
+    window.removeEventListener('pointerup', this.onPointerUp);
+    this.canvas.removeEventListener('wheel', this.onWheel);
+    this.canvas.removeEventListener('contextmenu', this.onContextMenu);
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('resize', this.onResize);
+    if (this.cinemaRT) {
+      this.cinemaRT.depthTexture?.dispose();
+      this.cinemaRT.dispose();
+    }
+    this.renderer.dispose();
+  }
+}

@@ -1,0 +1,982 @@
+import { create } from 'zustand';
+import type {
+  ActorItem,
+  AspectRatioPreset,
+  AutomationGroup,
+  AutomationLaneId,
+  AutomationMode,
+  CameraOpticsState,
+  DirectorProjectFile,
+  DirectorSceneSnapshot,
+  FramingPreset,
+  KeyLightState,
+  PropItem,
+  PropKind,
+  RigMode,
+  RigState,
+  SelectedEntity,
+  SensorFormat,
+  TimelineState,
+  Vec3,
+} from '../types/scene';
+import { ROOM_SPEC } from '../types/scene';
+import {
+  applyTouchReleaseBlend,
+  createEmptyLanes,
+  evaluateStateAtTime,
+  recordLaneSample,
+  resolveLaneMode,
+  smoothLane,
+  trimLane,
+} from '../engine/automation';
+import { getActorEyelineY, solveFramingPreset } from '../engine/optics';
+import { PROP_LABELS } from '../engine/props';
+
+const STORAGE_KEY = 'director-stage:v1';
+
+let idCounter = 100;
+function nextId(prefix: string): string {
+  idCounter += 1;
+  return `${prefix}_${Date.now().toString(36)}_${idCounter}`;
+}
+
+export function createStarterSnapshot(): DirectorSceneSnapshot {
+  const actorA: ActorItem = {
+    id: 'actor_a',
+    label: 'A',
+    position: { x: -2.4, y: 0, z: -2.0 },
+    rotationY: Math.PI * 0.42,
+    pose: 'standing',
+  };
+  const actorB: ActorItem = {
+    id: 'actor_b',
+    label: 'B',
+    position: { x: 2.2, y: 0, z: -1.6 },
+    rotationY: -Math.PI * 0.56,
+    pose: 'sitting',
+  };
+
+  const props: PropItem[] = [
+    {
+      id: 'prop_table_1',
+      kind: 'table',
+      label: 'Table 1',
+      seed: 1042,
+      position: { x: 0.0, y: 0, z: -1.8 },
+      rotationY: 0,
+      scale: 1,
+    },
+    {
+      id: 'prop_chair_1',
+      kind: 'chair',
+      label: 'Chair 1',
+      seed: 2019,
+      position: { x: 2.35, y: 0, z: -1.6 },
+      rotationY: -Math.PI * 0.56,
+      scale: 1,
+    },
+    {
+      id: 'prop_plant_1',
+      kind: 'potted_plant',
+      label: 'Potted Plant 1',
+      seed: 7741,
+      position: { x: -6.2, y: 0, z: -6.0 },
+      rotationY: 0.5,
+      scale: 1.15,
+    },
+    {
+      id: 'prop_lamp_1',
+      kind: 'floor_lamp',
+      label: 'Floor Lamp 1',
+      seed: 3318,
+      position: { x: 6.4, y: 0, z: -5.2 },
+      rotationY: 0,
+      scale: 1,
+    },
+  ];
+
+  const keyLight: KeyLightState = {
+    position: { x: 7.5, y: 9.5, z: 6.5 },
+    target: { x: 0, y: 3.2, z: -1.8 },
+    intensity: 2.4,
+    enabled: true,
+    castShadow: true,
+  };
+
+  const optics: CameraOpticsState = {
+    sensor: 'full_frame',
+    focalLengthMm: 35,
+    tStop: 2.0,
+    focusDistanceFt: 10.9,
+    autoFocusAim: false,
+    dofEnabled: true,
+    focusPeaking: false,
+    aspectRatio: '2.39:1',
+    showRuleOfThirds: true,
+    showCrosshair: false,
+  };
+
+  const rig: RigState = {
+    mode: 'tripod',
+    position: { x: 0.6, y: 5.2, z: 8.6 },
+    aimTarget: { x: -2.4, y: 5.2, z: -2.0 },
+    rollDeg: 0,
+    lockedActorId: null,
+    lockKeepOffset: false,
+    lockOffset: { x: 3.0, y: 0, z: 10.6 },
+    orbit: {
+      radiusFt: 10.5,
+      azimuthDeg: 18,
+      elevationDeg: 6,
+    },
+    dolly: {
+      points: [
+        { x: -7.5, y: 0, z: 7.5 },
+        { x: 0.0, y: 0, z: 9.2 },
+        { x: 7.5, y: 0, z: 6.8 },
+      ],
+      closed: false,
+      progress: 0.5,
+    },
+    crane: {
+      baseX: 6.5,
+      baseZ: 8.0,
+      armLengthFt: 9.0,
+      swingDeg: -45,
+      boomDeg: 22,
+    },
+    handheld: {
+      enabled: false,
+      intensity: 0.45,
+    },
+  };
+
+  const timeline: TimelineState = {
+    playing: false,
+    loop: true,
+    currentTime: 0,
+    durationSec: 10,
+    fps: 24,
+    globalMode: 'read',
+    groupModes: {
+      rig: 'off',
+      aim: 'off',
+      lens: 'off',
+    },
+    lanes: createEmptyLanes(),
+  };
+
+  return {
+    takeName: 'Studio_Take_01',
+    actors: [actorA, actorB],
+    props,
+    keyLight,
+    optics,
+    rig,
+    timeline,
+  };
+}
+
+function loadSavedSnapshot(): DirectorSceneSnapshot | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<DirectorProjectFile>;
+    if (!parsed || !Array.isArray(parsed.actors) || !parsed.rig || !parsed.optics) return null;
+    const starter = createStarterSnapshot();
+    return {
+      takeName: parsed.takeName ?? starter.takeName,
+      actors: parsed.actors,
+      props: Array.isArray(parsed.props) ? parsed.props : starter.props,
+      keyLight: { ...starter.keyLight, ...parsed.keyLight },
+      optics: { ...starter.optics, ...parsed.optics },
+      rig: {
+        ...starter.rig,
+        ...parsed.rig,
+        orbit: { ...starter.rig.orbit, ...parsed.rig.orbit },
+        dolly: { ...starter.rig.dolly, ...parsed.rig.dolly },
+        crane: { ...starter.rig.crane, ...parsed.rig.crane },
+        handheld: { ...starter.rig.handheld, ...parsed.rig.handheld },
+      },
+      timeline: {
+        ...starter.timeline,
+        ...parsed.timeline,
+        playing: false,
+        lanes: { ...createEmptyLanes(), ...(parsed.timeline?.lanes ?? {}) },
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface DirectorStoreState extends DirectorSceneSnapshot {
+  selected: SelectedEntity;
+  clickToFocusMode: boolean;
+  activeGestureLanes: Set<AutomationLaneId>;
+  lastRecordTime: number | null;
+  snapshotRequestId: number;
+
+  // Selection & UI toggles
+  setSelected: (sel: SelectedEntity) => void;
+  setTakeName: (name: string) => void;
+  setClickToFocusMode: (enabled: boolean) => void;
+
+  // Stage entities
+  spawnActor: () => void;
+  spawnProp: (kind: PropKind) => void;
+  updateActor: (id: string, patch: Partial<ActorItem>) => void;
+  toggleActorPose: (id: string) => void;
+  updateProp: (id: string, patch: Partial<PropItem>) => void;
+  duplicateSelected: () => void;
+  deleteSelected: () => void;
+  updateKeyLight: (patch: Partial<KeyLightState>) => void;
+
+  // Camera Rig & Presets
+  setRigMode: (mode: RigMode) => void;
+  updateRigPosition: (pos: Vec3) => void;
+  updateAimTarget: (target: Vec3) => void;
+  setRollDeg: (deg: number) => void;
+  setDollyProgress: (u: number) => void;
+  addDollyPoint: () => void;
+  updateDollyPoint: (index: number, pos: Vec3) => void;
+  removeDollyPoint: (index: number) => void;
+  toggleDollyClosed: () => void;
+  updateOrbit: (patch: Partial<RigState['orbit']>) => void;
+  updateCrane: (patch: Partial<RigState['crane']>) => void;
+  updateHandheld: (patch: Partial<RigState['handheld']>) => void;
+  applyFramingPreset: (preset: FramingPreset) => void;
+  toggleSubjectLock: () => void;
+
+  // Optics
+  setSensor: (sensor: SensorFormat) => void;
+  setFocalLengthMm: (mm: number) => void;
+  setTStop: (tStop: number) => void;
+  setFocusDistanceFt: (ft: number) => void;
+  setAspectRatio: (ar: AspectRatioPreset) => void;
+  updateOptics: (patch: Partial<CameraOpticsState>) => void;
+
+  // DAW Timeline & Automation
+  togglePlay: () => void;
+  setPlaying: (playing: boolean) => void;
+  toggleLoop: () => void;
+  seek: (t: number) => void;
+  setDuration: (sec: number) => void;
+  setFps: (fps: 24 | 30) => void;
+  setGlobalAutoMode: (mode: AutomationMode) => void;
+  setGroupAutoMode: (group: AutomationGroup, mode: AutomationMode) => void;
+  beginGesture: (lanes: AutomationLaneId[]) => void;
+  endGesture: (lanes: AutomationLaneId[]) => void;
+  advanceTimeline: (dtSec: number) => void;
+  smoothAutomationLane: (id: AutomationLaneId) => void;
+  trimAutomationLane: (id: AutomationLaneId, startSec: number, endSec: number) => void;
+  clearAutomationLane: (id: AutomationLaneId) => void;
+  clearAllAutomation: () => void;
+
+  // Project IO
+  getSnapshot: () => DirectorSceneSnapshot;
+  exportProjectJson: () => string;
+  importProjectJson: (raw: string) => boolean;
+  resetStudio: () => void;
+}
+
+function clampFloor(v: number, halfSpan: number): number {
+  return Math.max(-halfSpan + 0.6, Math.min(halfSpan - 0.6, v));
+}
+
+function readLiveLaneValue(state: DirectorStoreState, id: AutomationLaneId): number {
+  switch (id) {
+    case 'rig.posX':
+      return state.rig.position.x;
+    case 'rig.posZ':
+      return state.rig.position.z;
+    case 'rig.height':
+      return state.rig.position.y;
+    case 'rig.dollyU':
+      return state.rig.dolly.progress;
+    case 'rig.orbitAzimuth':
+      return state.rig.orbit.azimuthDeg;
+    case 'rig.craneSwing':
+      return state.rig.crane.swingDeg;
+    case 'rig.craneBoom':
+      return state.rig.crane.boomDeg;
+    case 'rig.roll':
+      return state.rig.rollDeg;
+    case 'aim.x':
+      return state.rig.aimTarget.x;
+    case 'aim.y':
+      return state.rig.aimTarget.y;
+    case 'aim.z':
+      return state.rig.aimTarget.z;
+    case 'lens.focalLengthMm':
+      return state.optics.focalLengthMm;
+    case 'lens.focusDistanceFt':
+      return state.optics.focusDistanceFt;
+    case 'lens.tStop':
+      return state.optics.tStop;
+  }
+}
+
+const initial = loadSavedSnapshot() ?? createStarterSnapshot();
+
+export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
+  ...initial,
+  selected: null,
+  clickToFocusMode: false,
+  activeGestureLanes: new Set<AutomationLaneId>(),
+  lastRecordTime: null,
+  snapshotRequestId: 0,
+
+  setSelected: (selected) => set({ selected }),
+  setTakeName: (takeName) => set({ takeName }),
+  setClickToFocusMode: (clickToFocusMode) => set({ clickToFocusMode }),
+
+  spawnActor: () =>
+    set((s) => {
+      const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+      const label = alphabet[s.actors.length % alphabet.length] + (s.actors.length >= 26 ? `${s.actors.length}` : '');
+      const offset = (s.actors.length % 5) * 1.6 - 3.2;
+      const actor: ActorItem = {
+        id: nextId('actor'),
+        label,
+        position: { x: clampFloor(offset, ROOM_SPEC.widthFt / 2), y: 0, z: clampFloor(1.5, ROOM_SPEC.depthFt / 2) },
+        rotationY: 0,
+        pose: 'standing',
+      };
+      return {
+        actors: [...s.actors, actor],
+        selected: { kind: 'actor', id: actor.id },
+      };
+    }),
+
+  spawnProp: (kind) =>
+    set((s) => {
+      const count = s.props.filter((p) => p.kind === kind).length + 1;
+      const seed = Math.floor(Math.random() * 1_000_000) + 1;
+      const angle = (s.props.length * 1.1) % (Math.PI * 2);
+      const radius = 2.5 + (s.props.length % 4) * 1.5;
+      const prop: PropItem = {
+        id: nextId('prop'),
+        kind,
+        label: `${PROP_LABELS[kind]} ${count}`,
+        seed,
+        position: {
+          x: clampFloor(Math.cos(angle) * radius, ROOM_SPEC.widthFt / 2),
+          y: 0,
+          z: clampFloor(Math.sin(angle) * radius, ROOM_SPEC.depthFt / 2),
+        },
+        rotationY: 0,
+        scale: 1,
+      };
+      return {
+        props: [...s.props, prop],
+        selected: { kind: 'prop', id: prop.id },
+      };
+    }),
+
+  updateActor: (id, patch) =>
+    set((s) => {
+      const actors = s.actors.map((a) =>
+        a.id === id
+          ? {
+              ...a,
+              ...patch,
+              position: patch.position
+                ? {
+                    x: clampFloor(patch.position.x, ROOM_SPEC.widthFt / 2),
+                    y: 0,
+                    z: clampFloor(patch.position.z, ROOM_SPEC.depthFt / 2),
+                  }
+                : a.position,
+            }
+          : a
+      );
+      let rig = s.rig;
+      if (s.rig.lockedActorId === id) {
+        const updated = actors.find((a) => a.id === id);
+        if (updated) {
+          const eyeY = getActorEyelineY(updated);
+          rig = {
+            ...rig,
+            aimTarget: { x: updated.position.x, y: eyeY - 0.1, z: updated.position.z },
+          };
+        }
+      }
+      return { actors, rig };
+    }),
+
+  toggleActorPose: (id) =>
+    set((s) => {
+      const actors = s.actors.map((a) =>
+        a.id === id ? { ...a, pose: a.pose === 'standing' ? ('sitting' as const) : ('standing' as const) } : a
+      );
+      let rig = s.rig;
+      if (s.rig.lockedActorId === id) {
+        const updated = actors.find((a) => a.id === id);
+        if (updated) {
+          rig = {
+            ...rig,
+            aimTarget: { x: updated.position.x, y: getActorEyelineY(updated) - 0.1, z: updated.position.z },
+          };
+        }
+      }
+      return { actors, rig };
+    }),
+
+  updateProp: (id, patch) =>
+    set((s) => ({
+      props: s.props.map((p) =>
+        p.id === id
+          ? {
+              ...p,
+              ...patch,
+              position: patch.position
+                ? {
+                    x: clampFloor(patch.position.x, ROOM_SPEC.widthFt / 2),
+                    y: Math.max(0, patch.position.y),
+                    z: clampFloor(patch.position.z, ROOM_SPEC.depthFt / 2),
+                  }
+                : p.position,
+            }
+          : p
+      ),
+    })),
+
+  duplicateSelected: () =>
+    set((s) => {
+      const sel = s.selected;
+      if (!sel) return s;
+      if (sel.kind === 'prop') {
+        const orig = s.props.find((p) => p.id === sel.id);
+        if (!orig) return s;
+        const copy: PropItem = {
+          ...orig,
+          id: nextId('prop'),
+          label: `${PROP_LABELS[orig.kind]} ${s.props.filter((p) => p.kind === orig.kind).length + 1}`,
+          seed: Math.floor(Math.random() * 1_000_000) + 1,
+          position: {
+            x: clampFloor(orig.position.x + 1.5, ROOM_SPEC.widthFt / 2),
+            y: orig.position.y,
+            z: clampFloor(orig.position.z + 1.5, ROOM_SPEC.depthFt / 2),
+          },
+        };
+        return { props: [...s.props, copy], selected: { kind: 'prop', id: copy.id } };
+      }
+      if (sel.kind === 'actor') {
+        const orig = s.actors.find((a) => a.id === sel.id);
+        if (!orig) return s;
+        const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+        const copy: ActorItem = {
+          ...orig,
+          id: nextId('actor'),
+          label: alphabet[s.actors.length % alphabet.length],
+          position: {
+            x: clampFloor(orig.position.x + 2.0, ROOM_SPEC.widthFt / 2),
+            y: 0,
+            z: clampFloor(orig.position.z + 1.0, ROOM_SPEC.depthFt / 2),
+          },
+        };
+        return { actors: [...s.actors, copy], selected: { kind: 'actor', id: copy.id } };
+      }
+      return s;
+    }),
+
+  deleteSelected: () =>
+    set((s) => {
+      const sel = s.selected;
+      if (!sel) return s;
+      if (sel.kind === 'prop') {
+        return {
+          props: s.props.filter((p) => p.id !== sel.id),
+          selected: null,
+        };
+      }
+      if (sel.kind === 'actor') {
+        const lockedActorId = s.rig.lockedActorId === sel.id ? null : s.rig.lockedActorId;
+        return {
+          actors: s.actors.filter((a) => a.id !== sel.id),
+          rig: { ...s.rig, lockedActorId },
+          selected: null,
+        };
+      }
+      if (sel.kind === 'dollyPin' && s.rig.dolly.points.length > 2) {
+        const idx = sel.index;
+        return {
+          rig: {
+            ...s.rig,
+            dolly: {
+              ...s.rig.dolly,
+              points: s.rig.dolly.points.filter((_, i) => i !== idx),
+            },
+          },
+          selected: null,
+        };
+      }
+      return s;
+    }),
+
+  updateKeyLight: (patch) =>
+    set((s) => ({
+      keyLight: {
+        ...s.keyLight,
+        ...patch,
+        position: patch.position
+          ? {
+              x: clampFloor(patch.position.x, ROOM_SPEC.widthFt / 2),
+              y: Math.max(2, Math.min(ROOM_SPEC.heightFt - 0.8, patch.position.y)),
+              z: clampFloor(patch.position.z, ROOM_SPEC.depthFt / 2),
+            }
+          : s.keyLight.position,
+      },
+    })),
+
+  setRigMode: (mode) => set((s) => ({ rig: { ...s.rig, mode } })),
+
+  updateRigPosition: (pos) =>
+    set((s) => ({
+      rig: {
+        ...s.rig,
+        position: {
+          x: clampFloor(pos.x, ROOM_SPEC.widthFt / 2),
+          y: Math.max(0.8, Math.min(ROOM_SPEC.heightFt - 0.6, pos.y)),
+          z: clampFloor(pos.z, ROOM_SPEC.depthFt / 2),
+        },
+      },
+    })),
+
+  updateAimTarget: (target) =>
+    set((s) => ({
+      rig: {
+        ...s.rig,
+        aimTarget: {
+          x: clampFloor(target.x, ROOM_SPEC.widthFt / 2),
+          y: Math.max(0.2, Math.min(ROOM_SPEC.heightFt - 0.5, target.y)),
+          z: clampFloor(target.z, ROOM_SPEC.depthFt / 2),
+        },
+      },
+    })),
+
+  setRollDeg: (rollDeg) =>
+    set((s) => ({
+      rig: { ...s.rig, rollDeg: Math.max(-45, Math.min(45, rollDeg)) },
+    })),
+
+  setDollyProgress: (u) =>
+    set((s) => ({
+      rig: {
+        ...s.rig,
+        dolly: { ...s.rig.dolly, progress: Math.max(0, Math.min(1, u)) },
+      },
+    })),
+
+  addDollyPoint: () =>
+    set((s) => {
+      const pts = s.rig.dolly.points;
+      const last = pts[pts.length - 1] ?? { x: 0, y: 0, z: 6 };
+      const nextPt: Vec3 = {
+        x: clampFloor(last.x + 3.0, ROOM_SPEC.widthFt / 2),
+        y: 0,
+        z: clampFloor(last.z - 2.0, ROOM_SPEC.depthFt / 2),
+      };
+      return {
+        rig: {
+          ...s.rig,
+          mode: 'dolly',
+          dolly: { ...s.rig.dolly, points: [...pts, nextPt] },
+        },
+      };
+    }),
+
+  updateDollyPoint: (index, pos) =>
+    set((s) => ({
+      rig: {
+        ...s.rig,
+        dolly: {
+          ...s.rig.dolly,
+          points: s.rig.dolly.points.map((p, i) =>
+            i === index
+              ? {
+                  x: clampFloor(pos.x, ROOM_SPEC.widthFt / 2),
+                  y: 0,
+                  z: clampFloor(pos.z, ROOM_SPEC.depthFt / 2),
+                }
+              : p
+          ),
+        },
+      },
+    })),
+
+  removeDollyPoint: (index) =>
+    set((s) => {
+      if (s.rig.dolly.points.length <= 2) return s;
+      return {
+        rig: {
+          ...s.rig,
+          dolly: {
+            ...s.rig.dolly,
+            points: s.rig.dolly.points.filter((_, i) => i !== index),
+          },
+        },
+      };
+    }),
+
+  toggleDollyClosed: () =>
+    set((s) => ({
+      rig: {
+        ...s.rig,
+        dolly: { ...s.rig.dolly, closed: !s.rig.dolly.closed },
+      },
+    })),
+
+  updateOrbit: (patch) =>
+    set((s) => ({
+      rig: { ...s.rig, orbit: { ...s.rig.orbit, ...patch } },
+    })),
+
+  updateCrane: (patch) =>
+    set((s) => ({
+      rig: { ...s.rig, crane: { ...s.rig.crane, ...patch } },
+    })),
+
+  updateHandheld: (patch) =>
+    set((s) => ({
+      rig: { ...s.rig, handheld: { ...s.rig.handheld, ...patch } },
+    })),
+
+  applyFramingPreset: (preset) =>
+    set((s) => {
+      const sel = s.selected;
+      const targetActor =
+        (sel?.kind === 'actor'
+          ? s.actors.find((a) => a.id === sel.id)
+          : s.rig.lockedActorId
+          ? s.actors.find((a) => a.id === s.rig.lockedActorId)
+          : null) ?? s.actors[0];
+      if (!targetActor) return s;
+
+      const sol = solveFramingPreset(preset, targetActor, s.actors, s.optics);
+      return {
+        rig: {
+          ...s.rig,
+          mode: 'tripod',
+          position: sol.position,
+          aimTarget: sol.aimTarget,
+          rollDeg: 0,
+          lockedActorId: targetActor.id,
+        },
+        optics: {
+          ...s.optics,
+          focalLengthMm: sol.focalLengthMm,
+          focusDistanceFt: sol.focusDistanceFt,
+        },
+      };
+    }),
+
+  toggleSubjectLock: () =>
+    set((s) => {
+      if (s.rig.lockedActorId) {
+        return { rig: { ...s.rig, lockedActorId: null } };
+      }
+      const sel = s.selected;
+      const targetActor =
+        (sel?.kind === 'actor'
+          ? s.actors.find((a) => a.id === sel.id)
+          : null) ?? s.actors[0];
+      if (!targetActor) return s;
+      return {
+        rig: {
+          ...s.rig,
+          lockedActorId: targetActor.id,
+          aimTarget: {
+            x: targetActor.position.x,
+            y: getActorEyelineY(targetActor) - 0.1,
+            z: targetActor.position.z,
+          },
+        },
+      };
+    }),
+
+  setSensor: (sensor) => set((s) => ({ optics: { ...s.optics, sensor } })),
+  setFocalLengthMm: (focalLengthMm) =>
+    set((s) => ({
+      optics: { ...s.optics, focalLengthMm: Math.max(14, Math.min(200, focalLengthMm)) },
+    })),
+  setTStop: (tStop) =>
+    set((s) => ({
+      optics: { ...s.optics, tStop: Math.max(1.4, Math.min(16, tStop)) },
+    })),
+  setFocusDistanceFt: (focusDistanceFt) =>
+    set((s) => ({
+      optics: {
+        ...s.optics,
+        autoFocusAim: false,
+        focusDistanceFt: Math.max(1, Math.min(50, focusDistanceFt)),
+      },
+    })),
+  setAspectRatio: (aspectRatio) => set((s) => ({ optics: { ...s.optics, aspectRatio } })),
+  updateOptics: (patch) => set((s) => ({ optics: { ...s.optics, ...patch } })),
+
+  togglePlay: () =>
+    set((s) => ({
+      timeline: { ...s.timeline, playing: !s.timeline.playing },
+      lastRecordTime: !s.timeline.playing ? s.timeline.currentTime : null,
+    })),
+  setPlaying: (playing) =>
+    set((s) => ({
+      timeline: { ...s.timeline, playing },
+      lastRecordTime: playing ? s.timeline.currentTime : null,
+    })),
+  toggleLoop: () =>
+    set((s) => ({ timeline: { ...s.timeline, loop: !s.timeline.loop } })),
+  seek: (t) =>
+    set((s) => {
+      const clamped = Math.max(0, Math.min(s.timeline.durationSec, t));
+      const nextTimeline = { ...s.timeline, currentTime: clamped };
+      const evaluated = evaluateStateAtTime(
+        { rig: s.rig, optics: s.optics, timeline: nextTimeline },
+        clamped
+      );
+      return {
+        timeline: nextTimeline,
+        rig: evaluated.rig,
+        optics: evaluated.optics,
+        lastRecordTime: clamped,
+      };
+    }),
+  setDuration: (durationSec) =>
+    set((s) => ({
+      timeline: {
+        ...s.timeline,
+        durationSec,
+        currentTime: Math.min(s.timeline.currentTime, durationSec),
+      },
+    })),
+  setFps: (fps) => set((s) => ({ timeline: { ...s.timeline, fps } })),
+  setGlobalAutoMode: (globalMode) =>
+    set((s) => ({ timeline: { ...s.timeline, globalMode } })),
+  setGroupAutoMode: (group, mode) =>
+    set((s) => ({
+      timeline: {
+        ...s.timeline,
+        groupModes: { ...s.timeline.groupModes, [group]: mode },
+      },
+    })),
+
+  beginGesture: (lanes) =>
+    set((s) => {
+      const next = new Set(s.activeGestureLanes);
+      lanes.forEach((l) => next.add(l));
+      return { activeGestureLanes: next };
+    }),
+
+  endGesture: (lanes) =>
+    set((s) => {
+      const next = new Set(s.activeGestureLanes);
+      let updatedLanes = s.timeline.lanes;
+      let changed = false;
+
+      for (const id of lanes) {
+        next.delete(id);
+        const lane = updatedLanes[id];
+        const mode = resolveLaneMode(s.timeline, lane.group);
+        if (s.timeline.playing && mode === 'touch' && lane.points.length > 1) {
+          const val = readLiveLaneValue(s, id);
+          updatedLanes = {
+            ...updatedLanes,
+            [id]: applyTouchReleaseBlend(lane, s.timeline.currentTime, val, 0.18),
+          };
+          changed = true;
+        }
+      }
+
+      return {
+        activeGestureLanes: next,
+        timeline: changed ? { ...s.timeline, lanes: updatedLanes } : s.timeline,
+      };
+    }),
+
+  advanceTimeline: (dtSec) =>
+    set((s) => {
+      if (!s.timeline.playing) return s;
+      const prevT = s.lastRecordTime ?? s.timeline.currentTime;
+      let nextT = s.timeline.currentTime + dtSec;
+      let stillPlaying: boolean = s.timeline.playing;
+
+      if (nextT >= s.timeline.durationSec) {
+        if (s.timeline.loop) {
+          nextT = nextT % s.timeline.durationSec;
+        } else {
+          nextT = s.timeline.durationSec;
+          stillPlaying = false;
+        }
+      }
+
+      const nextLanes = { ...s.timeline.lanes };
+      const writingLanes = new Set<AutomationLaneId>();
+
+      // Record any lanes armed in WRITE mode or actively touched in TOUCH mode
+      (Object.keys(nextLanes) as AutomationLaneId[]).forEach((id) => {
+        const lane = nextLanes[id];
+        const mode = resolveLaneMode(s.timeline, lane.group);
+        const shouldWrite =
+          mode === 'write' || (mode === 'touch' && s.activeGestureLanes.has(id));
+        if (shouldWrite) {
+          // Only auto-write rig lanes that belong to the active rig mode (avoid polluting unused rig lanes in global WRITE)
+          const relevant =
+            mode === 'touch' ||
+            id.startsWith('aim.') ||
+            id.startsWith('lens.') ||
+            id === 'rig.height' ||
+            id === 'rig.roll' ||
+            (s.rig.mode === 'tripod' && (id === 'rig.posX' || id === 'rig.posZ')) ||
+            (s.rig.mode === 'dolly' && id === 'rig.dollyU') ||
+            (s.rig.mode === 'orbit' && id === 'rig.orbitAzimuth') ||
+            (s.rig.mode === 'crane' && (id === 'rig.craneSwing' || id === 'rig.craneBoom'));
+
+          if (relevant) {
+            writingLanes.add(id);
+            const liveVal = readLiveLaneValue(s, id);
+            nextLanes[id] = recordLaneSample(lane, nextT, liveVal, prevT, s.timeline.durationSec);
+          }
+        }
+      });
+
+      const nextTimeline: TimelineState = {
+        ...s.timeline,
+        currentTime: nextT,
+        playing: stillPlaying,
+        lanes: nextLanes,
+      };
+
+      const evaluated = evaluateStateAtTime(
+        { rig: s.rig, optics: s.optics, timeline: nextTimeline },
+        nextT,
+        writingLanes
+      );
+
+      return {
+        timeline: nextTimeline,
+        rig: evaluated.rig,
+        optics: evaluated.optics,
+        lastRecordTime: nextT,
+      };
+    }),
+
+  smoothAutomationLane: (id) =>
+    set((s) => ({
+      timeline: {
+        ...s.timeline,
+        lanes: {
+          ...s.timeline.lanes,
+          [id]: smoothLane(s.timeline.lanes[id], 2),
+        },
+      },
+    })),
+
+  trimAutomationLane: (id, startSec, endSec) =>
+    set((s) => ({
+      timeline: {
+        ...s.timeline,
+        lanes: {
+          ...s.timeline.lanes,
+          [id]: trimLane(s.timeline.lanes[id], startSec, endSec),
+        },
+      },
+    })),
+
+  clearAutomationLane: (id) =>
+    set((s) => ({
+      timeline: {
+        ...s.timeline,
+        lanes: {
+          ...s.timeline.lanes,
+          [id]: { ...s.timeline.lanes[id], points: [] },
+        },
+      },
+    })),
+
+  clearAllAutomation: () =>
+    set((s) => ({
+      timeline: {
+        ...s.timeline,
+        lanes: createEmptyLanes(),
+      },
+    })),
+
+  getSnapshot: () => {
+    const s = get();
+    return {
+      takeName: s.takeName,
+      actors: s.actors,
+      props: s.props,
+      keyLight: s.keyLight,
+      optics: s.optics,
+      rig: s.rig,
+      timeline: { ...s.timeline, playing: false },
+    };
+  },
+
+  exportProjectJson: () => {
+    const snap = get().getSnapshot();
+    const file: DirectorProjectFile = { version: 1, ...snap };
+    return JSON.stringify(file, null, 2);
+  },
+
+  importProjectJson: (raw) => {
+    try {
+      const parsed = JSON.parse(raw) as Partial<DirectorProjectFile>;
+      if (!parsed || !Array.isArray(parsed.actors) || !parsed.rig || !parsed.optics) return false;
+      const starter = createStarterSnapshot();
+      set({
+        takeName: parsed.takeName ?? starter.takeName,
+        actors: parsed.actors,
+        props: Array.isArray(parsed.props) ? parsed.props : starter.props,
+        keyLight: { ...starter.keyLight, ...parsed.keyLight },
+        optics: { ...starter.optics, ...parsed.optics },
+        rig: {
+          ...starter.rig,
+          ...parsed.rig,
+          orbit: { ...starter.rig.orbit, ...parsed.rig.orbit },
+          dolly: { ...starter.rig.dolly, ...parsed.rig.dolly },
+          crane: { ...starter.rig.crane, ...parsed.rig.crane },
+          handheld: { ...starter.rig.handheld, ...parsed.rig.handheld },
+        },
+        timeline: {
+          ...starter.timeline,
+          ...parsed.timeline,
+          playing: false,
+          lanes: { ...createEmptyLanes(), ...(parsed.timeline?.lanes ?? {}) },
+        },
+        selected: null,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  resetStudio: () => {
+    const fresh = createStarterSnapshot();
+    set({ ...fresh, selected: null, activeGestureLanes: new Set(), lastRecordTime: null });
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(STORAGE_KEY);
+    }
+  },
+}));
+
+// Debounced auto-save to localStorage
+if (typeof window !== 'undefined' && window.localStorage) {
+  let saveTimer: number | null = null;
+  useDirectorStore.subscribe((state) => {
+    if (saveTimer !== null) window.clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(() => {
+      try {
+        const file: DirectorProjectFile = { version: 1, ...state.getSnapshot() };
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(file));
+      } catch {
+        // Ignore quota errors
+      }
+    }, 400);
+  });
+}
