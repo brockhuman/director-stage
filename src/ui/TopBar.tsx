@@ -105,8 +105,8 @@ export const TopBar: React.FC<TopBarProps> = ({ onCapturePng, onToast }) => {
     <header className="top-bar">
       <div className="top-group">
         <span className="brand-mark">
-          <span className="brand-glyph" aria-hidden="true">D</span>
-          Director Stage
+          <span className="brand-glyph" aria-hidden="true">m</span>
+          mirrorbox
         </span>
         <span className="top-sep" />
         <input

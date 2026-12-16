@@ -378,21 +378,29 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 8px;
+  padding: 3px 9px;
   border-radius: 4px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--muted);
+  border: 1px solid var(--border-strong);
+  background: var(--key);
+  color: #f3f4f6;
+  font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
+  letter-spacing: 0.04em;
   cursor: pointer;
+  transition: all 90ms ease;
 }
 
-.bezel-trigger:hover,
+.bezel-trigger:hover {
+  color: #ffffff;
+  background: var(--key-hover);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
 .bezel-trigger.open {
-  color: var(--text);
-  background: var(--key);
-  border-color: var(--border-strong);
+  background: var(--ivory);
+  color: var(--ivory-text);
+  border-color: var(--ivory);
 }
 
 .stage-popover-panel {
