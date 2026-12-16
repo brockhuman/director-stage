@@ -814,6 +814,7 @@ export class StageViewportEngine {
     const kind = root.userData.entityKind as string;
     const store = useDirectorStore.getState();
     this.dragVertical = e.shiftKey;
+    store.beginUndoBatch();
 
     if (kind === 'camera') {
       store.setSelected({ kind: 'camera' });
@@ -1012,6 +1013,7 @@ export class StageViewportEngine {
       if (this.activeDrag.kind === 'camera' || this.activeDrag.kind === 'aim') {
         useDirectorStore.getState().endGesture(this.activeDrag.lanes);
       }
+      useDirectorStore.getState().endUndoBatch();
       this.activeDrag = null;
     }
     if (this.canvas.hasPointerCapture(e.pointerId)) {
@@ -1051,8 +1053,44 @@ export class StageViewportEngine {
 
     const store = useDirectorStore.getState();
     const sel = store.selected;
+    const mod = e.metaKey || e.ctrlKey;
+    const key = e.key.toLowerCase();
 
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'd') {
+    if (mod && key === 'z') {
+      e.preventDefault();
+      if (e.shiftKey) store.redo();
+      else store.undo();
+      return;
+    }
+
+    if (mod && key === 'y') {
+      e.preventDefault();
+      store.redo();
+      return;
+    }
+
+    if (mod && key === 'c') {
+      const hasTextSelection = Boolean(window.getSelection()?.toString());
+      if (
+        !hasTextSelection &&
+        sel &&
+        (sel.kind === 'prop' || sel.kind === 'actor' || sel.kind === 'light')
+      ) {
+        e.preventDefault();
+        store.copySelected();
+      }
+      return;
+    }
+
+    if (mod && key === 'v') {
+      if (store.clipboard) {
+        e.preventDefault();
+        store.pasteClipboard();
+      }
+      return;
+    }
+
+    if (mod && key === 'd') {
       e.preventDefault();
       store.duplicateSelected();
       return;

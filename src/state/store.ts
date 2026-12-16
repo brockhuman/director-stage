@@ -35,12 +35,19 @@ import { getActorEyelineY, solveFramingPreset } from '../engine/optics';
 import { CHARACTER_SWATCHES, LIGHT_KIND_LABELS, PROP_LABELS } from '../engine/props';
 
 const STORAGE_KEY = 'director-stage:v1';
+const MAX_UNDO_STEPS = 50;
+const COALESCE_WINDOW_MS = 600;
 
 let idCounter = 100;
 function nextId(prefix: string): string {
   idCounter += 1;
   return `${prefix}_${Date.now().toString(36)}_${idCounter}`;
 }
+
+export type ClipboardItem =
+  | { kind: 'prop'; item: PropItem; pasteCount: number }
+  | { kind: 'actor'; item: ActorItem; pasteCount: number }
+  | { kind: 'light'; item: LightItem; pasteCount: number };
 
 export function createStarterSnapshot(): DirectorSceneSnapshot {
   const actorA: ActorItem = {
@@ -190,10 +197,6 @@ type LegacyProjectInput = Partial<DirectorProjectFile> & {
   keyLight?: KeyLightState;
 };
 
-/**
- * Migrates any v1 saved snapshot (with single `keyLight`, dummy `floor_lamp` props, or actors without `color`)
- * cleanly into the current multi-light + tinted-character snapshot format.
- */
 export function migrateSnapshot(parsed: LegacyProjectInput): DirectorSceneSnapshot | null {
   if (!parsed || !Array.isArray(parsed.actors) || !parsed.rig || !parsed.optics) return null;
   const starter = createStarterSnapshot();
@@ -286,6 +289,30 @@ function clampLightY(kind: LightKind, y: number): number {
   return Math.max(0.35, Math.min(ROOM_SPEC.heightFt - 0.6, y));
 }
 
+function extractSnapshot(s: DirectorSceneSnapshot): DirectorSceneSnapshot {
+  return structuredClone({
+    takeName: s.takeName,
+    actors: s.actors,
+    props: s.props,
+    lights: s.lights,
+    houseLightIntensity: s.houseLightIntensity,
+    optics: s.optics,
+    rig: s.rig,
+    timeline: { ...s.timeline, playing: false },
+  });
+}
+
+function sanitizeSelection(
+  sel: SelectedEntity,
+  snap: DirectorSceneSnapshot
+): SelectedEntity {
+  if (!sel) return null;
+  if (sel.kind === 'actor' && !snap.actors.some((a) => a.id === sel.id)) return null;
+  if (sel.kind === 'prop' && !snap.props.some((p) => p.id === sel.id)) return null;
+  if (sel.kind === 'light' && !snap.lights.some((l) => l.id === sel.id)) return null;
+  return sel;
+}
+
 export interface DirectorStoreState extends DirectorSceneSnapshot {
   selected: SelectedEntity;
   clickToFocusMode: boolean;
@@ -293,10 +320,27 @@ export interface DirectorStoreState extends DirectorSceneSnapshot {
   lastRecordTime: number | null;
   snapshotRequestId: number;
 
+  // Undo / Redo & Internal Clipboard (non-persisted)
+  undoPast: DirectorSceneSnapshot[];
+  undoFuture: DirectorSceneSnapshot[];
+  undoBatchActive: boolean;
+  undoBatchPushed: boolean;
+  lastUndoCoalesceKey: string | null;
+  lastUndoTimestamp: number;
+  clipboard: ClipboardItem | null;
+
   // Selection & UI toggles
   setSelected: (sel: SelectedEntity) => void;
   setTakeName: (name: string) => void;
   setClickToFocusMode: (enabled: boolean) => void;
+
+  // History & Clipboard
+  beginUndoBatch: () => void;
+  endUndoBatch: () => void;
+  undo: () => void;
+  redo: () => void;
+  copySelected: () => void;
+  pasteClipboard: () => void;
 
   // Stage entities
   spawnActor: () => void;
@@ -362,6 +406,39 @@ export interface DirectorStoreState extends DirectorSceneSnapshot {
   resetStudio: () => void;
 }
 
+function buildUndoPatch(
+  s: DirectorStoreState,
+  coalesceKey?: string
+): Partial<DirectorStoreState> {
+  const now = Date.now();
+  if (coalesceKey) {
+    if (s.undoBatchActive && s.undoBatchPushed) {
+      return { lastUndoTimestamp: now };
+    }
+    if (
+      !s.undoBatchActive &&
+      s.lastUndoCoalesceKey === coalesceKey &&
+      now - s.lastUndoTimestamp < COALESCE_WINDOW_MS
+    ) {
+      return { lastUndoTimestamp: now };
+    }
+  }
+
+  const snap = extractSnapshot(s);
+  const nextPast =
+    s.undoPast.length >= MAX_UNDO_STEPS
+      ? [...s.undoPast.slice(s.undoPast.length - MAX_UNDO_STEPS + 1), snap]
+      : [...s.undoPast, snap];
+
+  return {
+    undoPast: nextPast,
+    undoFuture: [],
+    undoBatchPushed: s.undoBatchActive ? true : s.undoBatchPushed,
+    lastUndoCoalesceKey: coalesceKey ?? null,
+    lastUndoTimestamp: now,
+  };
+}
+
 function readLiveLaneValue(state: DirectorStoreState, id: AutomationLaneId): number {
   switch (id) {
     case 'rig.posX':
@@ -405,12 +482,165 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
   lastRecordTime: null,
   snapshotRequestId: 0,
 
+  undoPast: [],
+  undoFuture: [],
+  undoBatchActive: false,
+  undoBatchPushed: false,
+  lastUndoCoalesceKey: null,
+  lastUndoTimestamp: 0,
+  clipboard: null,
+
   setSelected: (selected) => set({ selected }),
   setTakeName: (takeName) => set({ takeName }),
   setClickToFocusMode: (clickToFocusMode) => set({ clickToFocusMode }),
 
+  beginUndoBatch: () =>
+    set({
+      undoBatchActive: true,
+      undoBatchPushed: false,
+      lastUndoCoalesceKey: null,
+    }),
+
+  endUndoBatch: () =>
+    set({
+      undoBatchActive: false,
+      undoBatchPushed: false,
+      lastUndoCoalesceKey: null,
+    }),
+
+  undo: () =>
+    set((s) => {
+      if (s.undoPast.length === 0) return s;
+      const previous = s.undoPast[s.undoPast.length - 1];
+      const current = extractSnapshot(s);
+      const restored = structuredClone(previous);
+      return {
+        ...restored,
+        selected: sanitizeSelection(s.selected, restored),
+        undoPast: s.undoPast.slice(0, -1),
+        undoFuture: [...s.undoFuture.slice(-(MAX_UNDO_STEPS - 1)), current],
+        undoBatchActive: false,
+        undoBatchPushed: false,
+        lastUndoCoalesceKey: null,
+      };
+    }),
+
+  redo: () =>
+    set((s) => {
+      if (s.undoFuture.length === 0) return s;
+      const next = s.undoFuture[s.undoFuture.length - 1];
+      const current = extractSnapshot(s);
+      const restored = structuredClone(next);
+      return {
+        ...restored,
+        selected: sanitizeSelection(s.selected, restored),
+        undoPast: [...s.undoPast.slice(-(MAX_UNDO_STEPS - 1)), current],
+        undoFuture: s.undoFuture.slice(0, -1),
+        undoBatchActive: false,
+        undoBatchPushed: false,
+        lastUndoCoalesceKey: null,
+      };
+    }),
+
+  copySelected: () =>
+    set((s) => {
+      const sel = s.selected;
+      if (!sel) return s;
+      if (sel.kind === 'prop') {
+        const orig = s.props.find((p) => p.id === sel.id);
+        if (!orig) return s;
+        return { clipboard: { kind: 'prop', item: structuredClone(orig), pasteCount: 0 } };
+      }
+      if (sel.kind === 'actor') {
+        const orig = s.actors.find((a) => a.id === sel.id);
+        if (!orig) return s;
+        return { clipboard: { kind: 'actor', item: structuredClone(orig), pasteCount: 0 } };
+      }
+      if (sel.kind === 'light') {
+        const orig = s.lights.find((l) => l.id === sel.id);
+        if (!orig) return s;
+        return { clipboard: { kind: 'light', item: structuredClone(orig), pasteCount: 0 } };
+      }
+      return s;
+    }),
+
+  pasteClipboard: () =>
+    set((s) => {
+      const clip = s.clipboard;
+      if (!clip) return s;
+      const n = clip.pasteCount + 1;
+      const undoPatch = buildUndoPatch(s);
+
+      if (clip.kind === 'prop') {
+        const orig = clip.item;
+        // Offset cleanly along the prop's local right axis so wall-aligned shelves line up side-by-side
+        const step = 1.8 * n;
+        const rightX = Math.cos(orig.rotationY);
+        const rightZ = -Math.sin(orig.rotationY);
+        const count = s.props.filter((p) => p.kind === orig.kind).length + 1;
+        const copy: PropItem = {
+          ...structuredClone(orig),
+          id: nextId('prop'),
+          label: `${PROP_LABELS[orig.kind]} ${count}`,
+          position: {
+            x: clampFloor(orig.position.x + rightX * step, ROOM_SPEC.widthFt / 2),
+            y: orig.position.y,
+            z: clampFloor(orig.position.z + rightZ * step, ROOM_SPEC.depthFt / 2),
+          },
+        };
+        return {
+          ...undoPatch,
+          props: [...s.props, copy],
+          selected: { kind: 'prop', id: copy.id },
+          clipboard: { ...clip, pasteCount: n },
+        };
+      }
+
+      if (clip.kind === 'actor') {
+        const orig = clip.item;
+        const step = 1.6 * n;
+        const copy: ActorItem = {
+          ...structuredClone(orig),
+          id: nextId('actor'),
+          label: `${orig.label} ${n + 1}`,
+          position: {
+            x: clampFloor(orig.position.x + step, ROOM_SPEC.widthFt / 2),
+            y: 0,
+            z: clampFloor(orig.position.z + 0.6 * n, ROOM_SPEC.depthFt / 2),
+          },
+        };
+        return {
+          ...undoPatch,
+          actors: [...s.actors, copy],
+          selected: { kind: 'actor', id: copy.id },
+          clipboard: { ...clip, pasteCount: n },
+        };
+      }
+
+      // Light paste
+      const orig = clip.item;
+      const count = s.lights.filter((l) => l.kind === orig.kind).length + 1;
+      const copy: LightItem = {
+        ...structuredClone(orig),
+        id: nextId('light'),
+        label: `${LIGHT_KIND_LABELS[orig.kind]} ${count}`,
+        position: {
+          x: clampFloor(orig.position.x + 1.8 * n, ROOM_SPEC.widthFt / 2),
+          y: orig.position.y,
+          z: clampFloor(orig.position.z + 0.8 * n, ROOM_SPEC.depthFt / 2),
+        },
+      };
+      return {
+        ...undoPatch,
+        lights: [...s.lights, copy],
+        selected: { kind: 'light', id: copy.id },
+        clipboard: { ...clip, pasteCount: n },
+      };
+    }),
+
   spawnActor: () =>
     set((s) => {
+      const undoPatch = buildUndoPatch(s);
       const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
       const suffix =
         alphabet[s.actors.length % alphabet.length] +
@@ -429,6 +659,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
         pose: 'standing',
       };
       return {
+        ...undoPatch,
         actors: [...s.actors, actor],
         selected: { kind: 'actor', id: actor.id },
       };
@@ -436,6 +667,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   spawnProp: (kind) =>
     set((s) => {
+      const undoPatch = buildUndoPatch(s);
       const count = s.props.filter((p) => p.kind === kind).length + 1;
       const seed = Math.floor(Math.random() * 1_000_000) + 1;
       const angle = (s.props.length * 1.1) % (Math.PI * 2);
@@ -454,6 +686,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
         scale: 1,
       };
       return {
+        ...undoPatch,
         props: [...s.props, prop],
         selected: { kind: 'prop', id: prop.id },
       };
@@ -461,6 +694,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   spawnLight: (kind) =>
     set((s) => {
+      const undoPatch = buildUndoPatch(s);
       const count = s.lights.filter((l) => l.kind === kind).length + 1;
       const angle = (s.lights.length * 1.35 + 0.6) % (Math.PI * 2);
       const radius = kind === 'key_light' ? 7.5 : kind === 'floor_lamp' ? 5.2 : 2.6;
@@ -479,6 +713,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
         enabled: true,
       };
       return {
+        ...undoPatch,
         lights: [...s.lights, light],
         selected: { kind: 'light', id: light.id },
       };
@@ -486,6 +721,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   updateActor: (id, patch) =>
     set((s) => {
+      const undoPatch = buildUndoPatch(s, `actor:${id}`);
       const actors = s.actors.map((a) =>
         a.id === id
           ? {
@@ -512,11 +748,12 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
           };
         }
       }
-      return { actors, rig };
+      return { ...undoPatch, actors, rig };
     }),
 
   toggleActorPose: (id) =>
     set((s) => {
+      const undoPatch = buildUndoPatch(s);
       const actors = s.actors.map((a) =>
         a.id === id
           ? { ...a, pose: a.pose === 'standing' ? ('sitting' as const) : ('standing' as const) }
@@ -532,11 +769,12 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
           };
         }
       }
-      return { actors, rig };
+      return { ...undoPatch, actors, rig };
     }),
 
   deleteActor: (id) =>
     set((s) => ({
+      ...buildUndoPatch(s),
       actors: s.actors.filter((a) => a.id !== id),
       rig: s.rig.lockedActorId === id ? { ...s.rig, lockedActorId: null } : s.rig,
       selected: s.selected?.kind === 'actor' && s.selected.id === id ? null : s.selected,
@@ -544,12 +782,14 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   lockCameraToActor: (id) =>
     set((s) => {
+      const undoPatch = buildUndoPatch(s);
       if (s.rig.lockedActorId === id) {
-        return { rig: { ...s.rig, lockedActorId: null } };
+        return { ...undoPatch, rig: { ...s.rig, lockedActorId: null } };
       }
       const targetActor = s.actors.find((a) => a.id === id);
       if (!targetActor) return s;
       return {
+        ...undoPatch,
         selected: { kind: 'actor', id },
         rig: {
           ...s.rig,
@@ -565,6 +805,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   updateProp: (id, patch) =>
     set((s) => ({
+      ...buildUndoPatch(s, `prop:${id}`),
       props: s.props.map((p) =>
         p.id === id
           ? {
@@ -584,12 +825,14 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   deleteProp: (id) =>
     set((s) => ({
+      ...buildUndoPatch(s),
       props: s.props.filter((p) => p.id !== id),
       selected: s.selected?.kind === 'prop' && s.selected.id === id ? null : s.selected,
     })),
 
   updateLight: (id, patch) =>
     set((s) => ({
+      ...buildUndoPatch(s, `light:${id}`),
       lights: s.lights.map((l) =>
         l.id === id
           ? {
@@ -609,17 +852,22 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   deleteLight: (id) =>
     set((s) => ({
+      ...buildUndoPatch(s),
       lights: s.lights.filter((l) => l.id !== id),
       selected: s.selected?.kind === 'light' && s.selected.id === id ? null : s.selected,
     })),
 
   setHouseLightIntensity: (intensity) =>
-    set({ houseLightIntensity: Math.max(0, Math.min(1.5, intensity)) }),
+    set((s) => ({
+      ...buildUndoPatch(s, 'houseLight'),
+      houseLightIntensity: Math.max(0, Math.min(1.5, intensity)),
+    })),
 
   duplicateSelected: () =>
     set((s) => {
       const sel = s.selected;
       if (!sel) return s;
+      const undoPatch = buildUndoPatch(s);
       if (sel.kind === 'prop') {
         const orig = s.props.find((p) => p.id === sel.id);
         if (!orig) return s;
@@ -627,14 +875,14 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
           ...orig,
           id: nextId('prop'),
           label: `${PROP_LABELS[orig.kind]} ${s.props.filter((p) => p.kind === orig.kind).length + 1}`,
-          seed: Math.floor(Math.random() * 1_000_000) + 1,
+          seed: orig.seed,
           position: {
             x: clampFloor(orig.position.x + 1.5, ROOM_SPEC.widthFt / 2),
             y: orig.position.y,
             z: clampFloor(orig.position.z + 1.5, ROOM_SPEC.depthFt / 2),
           },
         };
-        return { props: [...s.props, copy], selected: { kind: 'prop', id: copy.id } };
+        return { ...undoPatch, props: [...s.props, copy], selected: { kind: 'prop', id: copy.id } };
       }
       if (sel.kind === 'actor') {
         const orig = s.actors.find((a) => a.id === sel.id);
@@ -650,7 +898,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
             z: clampFloor(orig.position.z + 1.0, ROOM_SPEC.depthFt / 2),
           },
         };
-        return { actors: [...s.actors, copy], selected: { kind: 'actor', id: copy.id } };
+        return { ...undoPatch, actors: [...s.actors, copy], selected: { kind: 'actor', id: copy.id } };
       }
       if (sel.kind === 'light') {
         const orig = s.lights.find((l) => l.id === sel.id);
@@ -666,7 +914,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
             z: clampFloor(orig.position.z + 1.5, ROOM_SPEC.depthFt / 2),
           },
         };
-        return { lights: [...s.lights, copy], selected: { kind: 'light', id: copy.id } };
+        return { ...undoPatch, lights: [...s.lights, copy], selected: { kind: 'light', id: copy.id } };
       }
       return s;
     }),
@@ -675,8 +923,10 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
     set((s) => {
       const sel = s.selected;
       if (!sel) return s;
+      const undoPatch = buildUndoPatch(s);
       if (sel.kind === 'prop') {
         return {
+          ...undoPatch,
           props: s.props.filter((p) => p.id !== sel.id),
           selected: null,
         };
@@ -684,6 +934,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       if (sel.kind === 'actor') {
         const lockedActorId = s.rig.lockedActorId === sel.id ? null : s.rig.lockedActorId;
         return {
+          ...undoPatch,
           actors: s.actors.filter((a) => a.id !== sel.id),
           rig: { ...s.rig, lockedActorId },
           selected: null,
@@ -691,6 +942,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       }
       if (sel.kind === 'light') {
         return {
+          ...undoPatch,
           lights: s.lights.filter((l) => l.id !== sel.id),
           selected: null,
         };
@@ -698,6 +950,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       if (sel.kind === 'dollyPin' && s.rig.dolly.points.length > 2) {
         const idx = sel.index;
         return {
+          ...undoPatch,
           rig: {
             ...s.rig,
             dolly: {
@@ -711,10 +964,11 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       return s;
     }),
 
-  setRigMode: (mode) => set((s) => ({ rig: { ...s.rig, mode } })),
+  setRigMode: (mode) => set((s) => ({ ...buildUndoPatch(s), rig: { ...s.rig, mode } })),
 
   updateRigPosition: (pos) =>
     set((s) => ({
+      ...buildUndoPatch(s, 'rig:pos'),
       rig: {
         ...s.rig,
         position: {
@@ -727,6 +981,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   updateAimTarget: (target) =>
     set((s) => ({
+      ...buildUndoPatch(s, 'rig:aim'),
       rig: {
         ...s.rig,
         aimTarget: {
@@ -739,11 +994,13 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   setRollDeg: (rollDeg) =>
     set((s) => ({
+      ...buildUndoPatch(s, 'rig:roll'),
       rig: { ...s.rig, rollDeg: Math.max(-45, Math.min(45, rollDeg)) },
     })),
 
   setDollyProgress: (u) =>
     set((s) => ({
+      ...buildUndoPatch(s, 'rig:dolly'),
       rig: {
         ...s.rig,
         dolly: { ...s.rig.dolly, progress: Math.max(0, Math.min(1, u)) },
@@ -760,6 +1017,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
         z: clampFloor(last.z - 2.0, ROOM_SPEC.depthFt / 2),
       };
       return {
+        ...buildUndoPatch(s),
         rig: {
           ...s.rig,
           mode: 'dolly',
@@ -770,6 +1028,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   updateDollyPoint: (index, pos) =>
     set((s) => ({
+      ...buildUndoPatch(s, `dollyPin:${index}`),
       rig: {
         ...s.rig,
         dolly: {
@@ -791,6 +1050,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
     set((s) => {
       if (s.rig.dolly.points.length <= 2) return s;
       return {
+        ...buildUndoPatch(s),
         rig: {
           ...s.rig,
           dolly: {
@@ -803,6 +1063,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   toggleDollyClosed: () =>
     set((s) => ({
+      ...buildUndoPatch(s),
       rig: {
         ...s.rig,
         dolly: { ...s.rig.dolly, closed: !s.rig.dolly.closed },
@@ -811,16 +1072,19 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   updateOrbit: (patch) =>
     set((s) => ({
+      ...buildUndoPatch(s, 'rig:orbit'),
       rig: { ...s.rig, orbit: { ...s.rig.orbit, ...patch } },
     })),
 
   updateCrane: (patch) =>
     set((s) => ({
+      ...buildUndoPatch(s, 'rig:crane'),
       rig: { ...s.rig, crane: { ...s.rig.crane, ...patch } },
     })),
 
   updateHandheld: (patch) =>
     set((s) => ({
+      ...buildUndoPatch(s),
       rig: { ...s.rig, handheld: { ...s.rig.handheld, ...patch } },
     })),
 
@@ -837,6 +1101,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
       const sol = solveFramingPreset(preset, targetActor, s.actors, s.optics);
       return {
+        ...buildUndoPatch(s),
         rig: {
           ...s.rig,
           mode: 'tripod',
@@ -855,8 +1120,9 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   toggleSubjectLock: () =>
     set((s) => {
+      const undoPatch = buildUndoPatch(s);
       if (s.rig.lockedActorId) {
-        return { rig: { ...s.rig, lockedActorId: null } };
+        return { ...undoPatch, rig: { ...s.rig, lockedActorId: null } };
       }
       const sel = s.selected;
       const targetActor =
@@ -865,6 +1131,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
           : null) ?? s.actors[0];
       if (!targetActor) return s;
       return {
+        ...undoPatch,
         rig: {
           ...s.rig,
           lockedActorId: targetActor.id,
@@ -877,24 +1144,29 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       };
     }),
 
-  setSensor: (sensor) => set((s) => ({ optics: { ...s.optics, sensor } })),
+  setSensor: (sensor) =>
+    set((s) => ({ ...buildUndoPatch(s), optics: { ...s.optics, sensor } })),
   setFocalLengthMm: (focalLengthMm) =>
     set((s) => ({
+      ...buildUndoPatch(s, 'optics:focal'),
       optics: { ...s.optics, focalLengthMm: Math.max(14, Math.min(200, focalLengthMm)) },
     })),
   setTStop: (tStop) =>
     set((s) => ({
+      ...buildUndoPatch(s, 'optics:tstop'),
       optics: { ...s.optics, tStop: Math.max(1.4, Math.min(16, tStop)) },
     })),
   setFocusDistanceFt: (focusDistanceFt) =>
     set((s) => ({
+      ...buildUndoPatch(s, 'optics:focus'),
       optics: {
         ...s.optics,
         autoFocusAim: false,
         focusDistanceFt: Math.max(1, Math.min(50, focusDistanceFt)),
       },
     })),
-  setAspectRatio: (aspectRatio) => set((s) => ({ optics: { ...s.optics, aspectRatio } })),
+  setAspectRatio: (aspectRatio) =>
+    set((s) => ({ ...buildUndoPatch(s), optics: { ...s.optics, aspectRatio } })),
   updateOptics: (patch) => set((s) => ({ optics: { ...s.optics, ...patch } })),
 
   togglePlay: () =>
@@ -1043,6 +1315,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   smoothAutomationLane: (id) =>
     set((s) => ({
+      ...buildUndoPatch(s),
       timeline: {
         ...s.timeline,
         lanes: {
@@ -1054,6 +1327,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   trimAutomationLane: (id, startSec, endSec) =>
     set((s) => ({
+      ...buildUndoPatch(s),
       timeline: {
         ...s.timeline,
         lanes: {
@@ -1065,6 +1339,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   clearAutomationLane: (id) =>
     set((s) => ({
+      ...buildUndoPatch(s),
       timeline: {
         ...s.timeline,
         lanes: {
@@ -1076,6 +1351,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   clearAllAutomation: () =>
     set((s) => ({
+      ...buildUndoPatch(s),
       timeline: {
         ...s.timeline,
         lanes: createEmptyLanes(),
@@ -1107,7 +1383,7 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       const parsed = JSON.parse(raw) as LegacyProjectInput;
       const migrated = migrateSnapshot(parsed);
       if (!migrated) return false;
-      set({ ...migrated, selected: null });
+      set((s) => ({ ...buildUndoPatch(s), ...migrated, selected: null }));
       return true;
     } catch {
       return false;
@@ -1116,7 +1392,13 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   resetStudio: () => {
     const fresh = createStarterSnapshot();
-    set({ ...fresh, selected: null, activeGestureLanes: new Set(), lastRecordTime: null });
+    set((s) => ({
+      ...buildUndoPatch(s),
+      ...fresh,
+      selected: null,
+      activeGestureLanes: new Set(),
+      lastRecordTime: null,
+    }));
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.removeItem(STORAGE_KEY);
     }

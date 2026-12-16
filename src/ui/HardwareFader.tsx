@@ -1,4 +1,5 @@
 import React, { useRef } from 'react';
+import { useDirectorStore } from '../state/store';
 
 interface HardwareFaderProps {
   headerLeft: React.ReactNode;
@@ -43,6 +44,7 @@ export const HardwareFader: React.FC<HardwareFaderProps> = ({
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     draggingRef.current = true;
+    useDirectorStore.getState().beginUndoBatch();
     onGestureStart?.();
     updateFromClientX(e.clientX);
   };
@@ -58,6 +60,7 @@ export const HardwareFader: React.FC<HardwareFaderProps> = ({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+    useDirectorStore.getState().endUndoBatch();
     onGestureEnd?.();
   };
 

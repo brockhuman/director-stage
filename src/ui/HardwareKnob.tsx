@@ -1,4 +1,5 @@
 import React, { useRef } from 'react';
+import { useDirectorStore } from '../state/store';
 
 interface HardwareKnobProps {
   label: string;
@@ -45,6 +46,7 @@ export const HardwareKnob: React.FC<HardwareKnobProps> = ({
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = { startY: e.clientY, startVal: value };
+    useDirectorStore.getState().beginUndoBatch();
     onGestureStart?.();
   };
 
@@ -62,6 +64,7 @@ export const HardwareKnob: React.FC<HardwareKnobProps> = ({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+    useDirectorStore.getState().endUndoBatch();
     onGestureEnd?.();
   };
 
