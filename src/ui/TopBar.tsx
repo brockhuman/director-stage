@@ -1,17 +1,15 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
+  ChevronDown,
   Download,
   FileCode2,
   FolderOpen,
-  Lock,
   RotateCcw,
   Save,
-  Unlock,
-  Video,
 } from 'lucide-react';
 import { useDirectorStore } from '../state/store';
-import type { FramingPreset, RigMode } from '../types/scene';
+import type { RigMode } from '../types/scene';
 import { downloadGLB, safeFileStem } from '../export/exportGlb';
 import { downloadBlenderPy } from '../export/exportBlenderPy';
 
@@ -27,33 +25,42 @@ const RIG_MODES: Array<{ id: RigMode; label: string }> = [
   { id: 'crane', label: 'Crane' },
 ];
 
-const FRAMING_PRESETS: Array<{ id: FramingPreset; label: string }> = [
-  { id: 'CU', label: 'CU' },
-  { id: 'MS', label: 'MS' },
-  { id: 'WS', label: 'WS' },
-  { id: 'OTS', label: 'OTS' },
-  { id: 'LOW_ANGLE', label: 'Low' },
-  { id: 'BIRD_EYE', label: "Bird's" },
-];
-
 export const TopBar: React.FC<TopBarProps> = ({ onCapturePng, onToast }) => {
+  const [exportOpen, setExportOpen] = useState(false);
+  const exportRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
   const takeName = useDirectorStore((s) => s.takeName);
   const setTakeName = useDirectorStore((s) => s.setTakeName);
   const rigMode = useDirectorStore((s) => s.rig.mode);
   const handheldEnabled = useDirectorStore((s) => s.rig.handheld.enabled);
-  const lockedActorId = useDirectorStore((s) => s.rig.lockedActorId);
   const setRigMode = useDirectorStore((s) => s.setRigMode);
   const updateHandheld = useDirectorStore((s) => s.updateHandheld);
-  const applyFramingPreset = useDirectorStore((s) => s.applyFramingPreset);
-  const toggleSubjectLock = useDirectorStore((s) => s.toggleSubjectLock);
   const getSnapshot = useDirectorStore((s) => s.getSnapshot);
   const exportProjectJson = useDirectorStore((s) => s.exportProjectJson);
   const importProjectJson = useDirectorStore((s) => s.importProjectJson);
   const resetStudio = useDirectorStore((s) => s.resetStudio);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!exportOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (exportRef.current && !exportRef.current.contains(e.target as Node)) {
+        setExportOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExportOpen(false);
+    };
+    window.addEventListener('pointerdown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [exportOpen]);
 
   const handleExportGlb = async () => {
+    setExportOpen(false);
     try {
       const snap = getSnapshot();
       const file = await downloadGLB(snap);
@@ -64,6 +71,7 @@ export const TopBar: React.FC<TopBarProps> = ({ onCapturePng, onToast }) => {
   };
 
   const handleExportBlenderPy = () => {
+    setExportOpen(false);
     const snap = getSnapshot();
     const pyFile = downloadBlenderPy(snap);
     onToast(`Exported Blender optical importer: ${pyFile}`);
@@ -96,10 +104,11 @@ export const TopBar: React.FC<TopBarProps> = ({ onCapturePng, onToast }) => {
   return (
     <header className="top-bar">
       <div className="top-group">
-        <span className="brand-tag">
-          <Video size={14} />
+        <span className="brand-mark">
+          <span className="brand-glyph" aria-hidden="true">D</span>
           Director Stage
         </span>
+        <span className="top-sep" />
         <input
           className="take-input"
           value={takeName}
@@ -107,14 +116,14 @@ export const TopBar: React.FC<TopBarProps> = ({ onCapturePng, onToast }) => {
           title="Take Name"
           aria-label="Take Name"
         />
+      </div>
 
-        <div className="divider" />
-
-        <div className="pill-group" role="group" aria-label="Rig Mode">
+      <div className="top-group">
+        <div className="hw-keycap-bank" role="group" aria-label="Rig Mode">
           {RIG_MODES.map((m) => (
             <button
               key={m.id}
-              className={`btn ${rigMode === m.id ? 'active' : ''}`}
+              className={`hw-keycap ${rigMode === m.id ? 'ivory' : ''}`}
               onClick={() => setRigMode(m.id)}
             >
               {m.label}
@@ -123,7 +132,7 @@ export const TopBar: React.FC<TopBarProps> = ({ onCapturePng, onToast }) => {
         </div>
 
         <button
-          className={`btn subtle ${handheldEnabled ? 'active-cyan' : ''}`}
+          className={`hw-text-toggle ${handheldEnabled ? 'on' : ''}`}
           onClick={() => updateHandheld({ enabled: !handheldEnabled })}
           title="Additive handheld breathing & micro-sway"
         >
@@ -132,46 +141,13 @@ export const TopBar: React.FC<TopBarProps> = ({ onCapturePng, onToast }) => {
       </div>
 
       <div className="top-group">
-        <div className="pill-group" role="group" aria-label="Subject Framing Presets">
-          {FRAMING_PRESETS.map((p) => (
-            <button
-              key={p.id}
-              className="btn"
-              onClick={() => applyFramingPreset(p.id)}
-              title={`Snap camera to ${p.label} on selected actor`}
-            >
-              {p.label}
-            </button>
-          ))}
-        </div>
         <button
-          className={`btn subtle ${lockedActorId ? 'active-emerald' : ''}`}
-          onClick={toggleSubjectLock}
-          title="Keep camera aim locked to actor when dragging them"
+          className="hw-icon-btn"
+          onClick={() => fileInputRef.current?.click()}
+          title="Load Project (.director.json)"
+          aria-label="Load Project"
         >
-          {lockedActorId ? <Lock size={12} /> : <Unlock size={12} />}
-          {lockedActorId ? 'Locked' : 'Lock'}
-        </button>
-      </div>
-
-      <div className="top-group">
-        <button className="btn primary" onClick={handleExportGlb} title="Export full editable 30x30 room + animated camera (.glb)">
-          <Download size={12} />
-          Export .GLB
-        </button>
-        <button className="btn subtle" onClick={handleExportBlenderPy} title="Download Blender companion script for animated focal length & DoF">
-          <FileCode2 size={12} />
-          Blender .PY
-        </button>
-        <button className="btn subtle" onClick={onCapturePng} title="Capture Cinema Monitor Still (.png)">
-          <Camera size={12} />
-          Still
-        </button>
-        <button className="btn subtle" onClick={handleSaveJson} title="Save Project (.director.json)">
-          <Save size={12} />
-        </button>
-        <button className="btn subtle" onClick={() => fileInputRef.current?.click()} title="Load Project (.director.json)">
-          <FolderOpen size={12} />
+          <FolderOpen size={14} />
         </button>
         <input
           ref={fileInputRef}
@@ -181,15 +157,62 @@ export const TopBar: React.FC<TopBarProps> = ({ onCapturePng, onToast }) => {
           onChange={handleLoadJson}
         />
         <button
-          className="btn subtle"
+          className="hw-icon-btn"
+          onClick={handleSaveJson}
+          title="Save Project (.director.json)"
+          aria-label="Save Project"
+        >
+          <Save size={14} />
+        </button>
+        <button
+          className="hw-icon-btn"
+          onClick={onCapturePng}
+          title="Capture Cinema Monitor Still (.png)"
+          aria-label="Capture Still"
+        >
+          <Camera size={14} />
+        </button>
+        <button
+          className="hw-icon-btn"
           onClick={() => {
             resetStudio();
             onToast('Reset to starter 30×30 studio');
           }}
           title="Reset Starter Studio"
+          aria-label="Reset Studio"
         >
-          <RotateCcw size={12} />
+          <RotateCcw size={13} />
         </button>
+
+        <div ref={exportRef} className="export-menu-wrap">
+          <button
+            className={`hw-export-btn ${exportOpen ? 'open' : ''}`}
+            onClick={() => setExportOpen((o) => !o)}
+          >
+            <Download size={12} />
+            Export
+            <ChevronDown size={12} />
+          </button>
+
+          {exportOpen && (
+            <div className="export-dropdown">
+              <button className="export-item" onClick={handleExportGlb}>
+                <Download size={13} />
+                <div>
+                  <div className="export-item-title">Export 3D Take (.GLB)</div>
+                  <div className="export-item-sub">Editable metric room + actors + lights + camera</div>
+                </div>
+              </button>
+              <button className="export-item" onClick={handleExportBlenderPy}>
+                <FileCode2 size={13} />
+                <div>
+                  <div className="export-item-title">Blender Importer (.PY)</div>
+                  <div className="export-item-sub">Auto-binds lens zoom &amp; DoF keyframes</div>
+                </div>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </header>
   );

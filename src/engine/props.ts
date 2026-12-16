@@ -53,10 +53,12 @@ export const CHARACTER_SWATCHES = [
   '#5a8b87',
 ] as const;
 
+export const STUDIO_LIGHT_HEX = 0xfff0dc;
+
 export const LIGHT_TEMP_HEX: Record<LightTemp, number> = {
-  warm: 0xffd29d,
-  neutral: 0xfff5e8,
-  cool: 0xd4e8ff,
+  warm: STUDIO_LIGHT_HEX,
+  neutral: STUDIO_LIGHT_HEX,
+  cool: STUDIO_LIGHT_HEX,
 };
 
 export const LIGHT_KIND_LABELS: Record<LightKind, string> = {

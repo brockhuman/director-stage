@@ -96,6 +96,7 @@ export class StageViewportEngine {
   private rafId = 0;
   private lastFrameMs = performance.now();
   private disposed = false;
+  private resizeObserver: ResizeObserver | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -174,6 +175,10 @@ export class StageViewportEngine {
     this.dofScene.add(quad);
 
     this.attachEvents();
+    if (typeof ResizeObserver !== 'undefined' && this.canvas.parentElement) {
+      this.resizeObserver = new ResizeObserver(() => this.resize());
+      this.resizeObserver.observe(this.canvas.parentElement);
+    }
     this.resize();
     this.loop();
   }
@@ -1099,6 +1104,8 @@ export class StageViewportEngine {
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
