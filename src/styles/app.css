@@ -1482,3 +1482,48 @@ input[type='range'] {
   pointer-events: none;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
 }
+
+/* Contextual Bottom-Left Selection Inspector Card */
+.selection-inspector-card {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  width: 248px;
+  background: rgba(22, 24, 29, 0.94);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  z-index: 15;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+  animation: inspectorFadeIn 120ms ease-out;
+}
+
+.inspector-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border);
+}
+
+.inspector-pose-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+@keyframes inspectorFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

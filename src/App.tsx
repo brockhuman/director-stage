@@ -4,6 +4,7 @@ import { StageViewportEngine } from './scene/StageViewportEngine';
 import { TopBar } from './ui/TopBar';
 import { MonitorBezelBar } from './ui/MonitorBezelBar';
 import { MonitorHud } from './ui/MonitorHud';
+import { SelectionInspectorCard } from './ui/SelectionInspectorCard';
 import { ControlDesk } from './ui/ControlDesk';
 import { AutomationDeck } from './ui/AutomationDeck';
 
@@ -50,6 +51,7 @@ export const App: React.FC = () => {
         <main className="viewport-stage">
           <canvas ref={canvasRef} className="stage-canvas" />
           <div className="split-divider" style={{ left: `${splitRatio * 100}%` }} />
+          <SelectionInspectorCard />
           <MonitorHud splitRatio={splitRatio} />
         </main>
       </div>
