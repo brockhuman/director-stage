@@ -11,6 +11,7 @@ import type {
   TimelineState,
 } from '../types/scene';
 import { evaluateCameraRig } from './rigs';
+import { evaluateSequenceAtTime } from './cameraClips';
 
 export const LANE_META: Record<
   AutomationLaneId,
@@ -282,16 +283,42 @@ export interface CameraTimelineSample {
  * Deterministic timeline sampler used by both verification tests and 24/30fps .glb / Blender .py export.
  */
 export function sampleCameraTimeline(
-  state: Pick<DirectorSceneSnapshot, 'rig' | 'optics' | 'timeline'>,
+  state: Pick<
+    DirectorSceneSnapshot,
+    'rig' | 'optics' | 'timeline' | 'cameraTracks' | 'cameraClips' | 'monitorMode'
+  >,
   fpsOverride?: number
 ): CameraTimelineSample[] {
   const fps = fpsOverride ?? state.timeline.fps;
   const duration = Math.max(0.5, state.timeline.durationSec);
   const totalFrames = Math.max(1, Math.round(duration * fps));
   const samples: CameraTimelineSample[] = [];
+  const useSequence =
+    state.monitorMode === 'edit' &&
+    Array.isArray(state.cameraTracks) &&
+    Array.isArray(state.cameraClips) &&
+    state.cameraClips.length > 0;
 
   for (let frame = 0; frame <= totalFrames; frame++) {
     const t = Math.min(duration, frame / fps);
+
+    if (useSequence) {
+      const hit = evaluateSequenceAtTime(state.cameraTracks!, state.cameraClips!, t);
+      if (hit) {
+        const s = hit.sample;
+        samples.push({
+          frame,
+          t,
+          position: new THREE.Vector3(s.pos[0], s.pos[1], s.pos[2]),
+          quaternion: new THREE.Quaternion(s.quat[0], s.quat[1], s.quat[2], s.quat[3]),
+          focalLengthMm: s.focalLengthMm,
+          focusDistanceFt: s.focusDistanceFt,
+          tStop: s.tStop,
+        });
+        continue;
+      }
+    }
+
     const evaluated = evaluateStateAtTime(state, t);
     const rigPose = evaluateCameraRig(evaluated.rig, t);
     const focusDistanceFt = evaluated.optics.autoFocusAim

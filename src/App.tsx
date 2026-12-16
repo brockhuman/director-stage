@@ -5,8 +5,9 @@ import { TopBar } from './ui/TopBar';
 import { MonitorBezelBar } from './ui/MonitorBezelBar';
 import { MonitorHud } from './ui/MonitorHud';
 import { SelectionInspectorCard } from './ui/SelectionInspectorCard';
+import { MocapHudOverlay } from './ui/MocapHudOverlay';
 import { ControlDesk } from './ui/ControlDesk';
-import { AutomationDeck } from './ui/AutomationDeck';
+import { TimelineNLE } from './ui/TimelineNLE';
 
 export const App: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -52,6 +53,7 @@ export const App: React.FC = () => {
           <canvas ref={canvasRef} className="stage-canvas" />
           <div className="split-divider" style={{ left: `${splitRatio * 100}%` }} />
           <SelectionInspectorCard />
+          <MocapHudOverlay />
           <MonitorHud splitRatio={splitRatio} />
         </main>
       </div>
@@ -59,7 +61,7 @@ export const App: React.FC = () => {
       {deskVisible && (
         <div className="desk-container">
           <ControlDesk splitRatio={splitRatio} />
-          <AutomationDeck />
+          <TimelineNLE />
         </div>
       )}
 

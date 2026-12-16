@@ -30,6 +30,7 @@ export const AutomationDeck: React.FC = () => {
   const isScrubbingRef = useRef(false);
 
   const timeline = useDirectorStore((s) => s.timeline);
+  const actors = useDirectorStore((s) => s.actors);
   const togglePlay = useDirectorStore((s) => s.togglePlay);
   const toggleLoop = useDirectorStore((s) => s.toggleLoop);
   const seek = useDirectorStore((s) => s.seek);
@@ -153,14 +154,35 @@ export const AutomationDeck: React.FC = () => {
     drawLane(selectedLane, true);
 
     if (!anyPoints) {
-      ctx.fillStyle = 'rgba(140, 147, 163, 0.45)';
-      ctx.font = '11px Inter, -apple-system, sans-serif';
-      ctx.fillText(
-        'Arm TOUCH or WRITE, press Play (Space), and move the Fader or Rotary Knobs to record live curves.',
-        14,
-        plotTop + plotH * 0.55
-      );
+      const hasActorMotion = actors.some((a) => a.motionClip && a.motionClip.frames.length > 0);
+      if (!hasActorMotion) {
+        ctx.fillStyle = 'rgba(140, 147, 163, 0.45)';
+        ctx.font = '11px Inter, -apple-system, sans-serif';
+        ctx.fillText(
+          'Arm TOUCH or WRITE, press Play (Space), and move the Fader or Rotary Knobs to record live curves.',
+          14,
+          plotTop + plotH * 0.55
+        );
+      }
     }
+
+    // Actor recorded motion clip bars along bottom edge of oscilloscope
+    const animatedActors = actors.filter((a) => a.motionClip && a.motionClip.frames.length > 0);
+    animatedActors.forEach((actor, idx) => {
+      const clip = actor.motionClip!;
+      const startT = clip.frames[0].t;
+      const endT = clip.frames[clip.frames.length - 1].t;
+      const x0 = (Math.max(0, startT) / dur) * w;
+      const x1 = (Math.min(dur, endT) / dur) * w;
+      const barH = 5;
+      const barY = h - 7 - idx * 7;
+      if (barY < plotTop) return;
+
+      ctx.fillStyle = actor.color || '#34d399';
+      ctx.globalAlpha = 0.78;
+      ctx.fillRect(x0, barY, Math.max(3, x1 - x0), barH);
+      ctx.globalAlpha = 1;
+    });
 
     // Amber playhead needle + top cap
     const px = (timeline.currentTime / dur) * w;
@@ -186,7 +208,7 @@ export const AutomationDeck: React.FC = () => {
       ctx.arc(px, iy, 3.6, 0, Math.PI * 2);
       ctx.fill();
     }
-  }, [timeline, selectedLane]);
+  }, [timeline, selectedLane, actors]);
 
   const scrubAtClientX = (clientX: number) => {
     const canvas = canvasRef.current;

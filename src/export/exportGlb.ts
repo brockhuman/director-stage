@@ -10,11 +10,19 @@ import {
 } from '../engine/optics';
 import {
   LIGHT_TEMP_HEX,
-  buildActorGroup,
   buildLightFixtureGroup,
   buildPropGroup,
   buildRoomGroup,
 } from '../engine/props';
+import {
+  ACTOR_BONE_IDS,
+  NEUTRAL_HIPS_Y,
+  applyPoseToActorRig,
+  buildArticulatedActorGroup,
+  type ArticulatedActorRig,
+} from '../engine/actorRig';
+import { evaluateActorPoseAtTime } from '../engine/actorMotion';
+import type { ActorBoneId, ActorItem } from '../types/scene';
 
 export interface ExportSceneBundle {
   scene: THREE.Scene;
@@ -48,8 +56,14 @@ export function buildExportScene(state: DirectorSceneSnapshot): ExportSceneBundl
   room.ceiling.visible = true;
   stageGroup.add(room.group);
 
+  const actorRigs: Array<{ actor: ActorItem; rig: ArticulatedActorRig }> = [];
   state.actors.forEach((actor, idx) => {
-    stageGroup.add(buildActorGroup(actor, idx));
+    const rig = buildArticulatedActorGroup(actor, idx);
+    if (actor.motionClip && actor.motionClip.frames.length > 0) {
+      applyPoseToActorRig(rig, evaluateActorPoseAtTime(actor, 0));
+    }
+    stageGroup.add(rig.group);
+    actorRigs.push({ actor, rig });
   });
 
   state.props.forEach((prop) => {
@@ -110,10 +124,49 @@ export function buildExportScene(state: DirectorSceneSnapshot): ExportSceneBundl
 
   const posTrack = new THREE.VectorKeyframeTrack('CinemaCamera.position', times, positions);
   const quatTrack = new THREE.QuaternionKeyframeTrack('CinemaCamera.quaternion', times, quaternions);
+  const tracks: THREE.KeyframeTrack[] = [posTrack, quatTrack];
+
+  // Bake recorded actor motion clips as hierarchical joint tracks (in stageGroup foot space)
+  for (const { actor, rig } of actorRigs) {
+    if (!actor.motionClip || actor.motionClip.frames.length === 0) continue;
+
+    const hipsPosValues: number[] = [];
+    const boneQuatValues: Record<ActorBoneId, number[]> = {} as Record<ActorBoneId, number[]>;
+    for (const boneId of ACTOR_BONE_IDS) {
+      boneQuatValues[boneId] = [];
+    }
+
+    for (const s of samples) {
+      const pose = evaluateActorPoseAtTime(actor, s.t);
+      hipsPosValues.push(
+        pose.hipsXOffset ?? 0,
+        NEUTRAL_HIPS_Y + pose.hipsYOffset,
+        pose.hipsZOffset ?? 0
+      );
+      for (const boneId of ACTOR_BONE_IDS) {
+        const q = pose.bones[boneId];
+        boneQuatValues[boneId].push(q[0], q[1], q[2], q[3]);
+      }
+    }
+
+    tracks.push(
+      new THREE.VectorKeyframeTrack(`${rig.hips.name}.position`, times, hipsPosValues)
+    );
+    for (const boneId of ACTOR_BONE_IDS) {
+      tracks.push(
+        new THREE.QuaternionKeyframeTrack(
+          `${rig.bones[boneId].name}.quaternion`,
+          times,
+          boneQuatValues[boneId]
+        )
+      );
+    }
+  }
+
   const clip = new THREE.AnimationClip(
     'Take_Camera_Move',
     state.timeline.durationSec,
-    [posTrack, quatTrack]
+    tracks
   );
 
   const gate = SENSOR_GATES[state.optics.sensor];

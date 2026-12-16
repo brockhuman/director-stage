@@ -10,7 +10,6 @@ import {
 import { buildDollyCurve, evaluateCameraRig } from '../engine/rigs';
 import {
   LIGHT_TEMP_HEX,
-  buildActorGroup,
   buildCinemaCameraGizmoGroup,
   buildFloorGridGroup,
   buildLightFixtureGroup,
@@ -20,6 +19,19 @@ import {
   type CameraRigGizmoBundle,
   type RoomGroupBundle,
 } from '../engine/props';
+import {
+  applyPoseToActorRig,
+  buildArticulatedActorGroup,
+  getRestPoseFrame,
+  type ArticulatedActorRig,
+} from '../engine/actorRig';
+import { evaluateActorPoseAtTime } from '../engine/actorMotion';
+import { getLiveActorPose } from '../engine/livePoseRegistry';
+import {
+  appendCameraCaptureSample,
+  evaluateSequenceAtTime,
+} from '../engine/cameraClips';
+import { stageAudioEngine } from '../engine/audioEngine';
 import { createDofShaderMaterial } from './dofShader';
 import { safeFileStem } from '../export/exportGlb';
 
@@ -64,9 +76,10 @@ export class StageViewportEngine {
   private dollyPins: THREE.Mesh[] = [];
   private craneArmGroup: THREE.Group;
 
-  private actorMeshes = new Map<string, { sig: string; group: THREE.Group }>();
+  private actorMeshes = new Map<string, { sig: string; rig: ArticulatedActorRig }>();
   private propMeshes = new Map<string, { sig: string; group: THREE.Group }>();
   private dollySig = '';
+  private liveHeadWorldTemp = new THREE.Vector3();
 
   // Pass 2 DoF pipeline
   private cinemaRT: THREE.WebGLRenderTarget | null = null;
@@ -95,6 +108,8 @@ export class StageViewportEngine {
   private splitRatio = 0.5;
   private rafId = 0;
   private lastFrameMs = performance.now();
+  private wasPlaying = false;
+  private lastAudioSyncT = 0;
   private disposed = false;
   private resizeObserver: ResizeObserver | null = null;
 
@@ -295,28 +310,39 @@ export class StageViewportEngine {
   private syncSceneWithStore(): void {
     const state = useDirectorStore.getState();
 
-    // Sync Actors
+    // Sync Actors (articulated matte-clay rigs + live mocap or timeline playback)
     const activeActorIds = new Set<string>();
     state.actors.forEach((actor, idx) => {
       activeActorIds.add(actor.id);
-      const sig = `${actor.pose}:${actor.label}:${actor.color}:${idx}`;
+      const sig = `${actor.label}:${actor.color}:${actor.handProp ?? 'none'}:${idx}`;
       const existing = this.actorMeshes.get(actor.id);
       if (!existing || existing.sig !== sig) {
-        if (existing) this.scene.remove(existing.group);
-        const group = buildActorGroup(actor, idx);
-        this.scene.add(group);
-        this.actorMeshes.set(actor.id, { sig, group });
+        if (existing) this.scene.remove(existing.rig.group);
+        const rig = buildArticulatedActorGroup(actor, idx);
+        this.scene.add(rig.group);
+        this.actorMeshes.set(actor.id, { sig, rig });
       }
       const entry = this.actorMeshes.get(actor.id)!;
-      entry.group.position.set(actor.position.x, actor.position.y, actor.position.z);
-      entry.group.rotation.y = actor.rotationY;
+      entry.rig.group.position.set(actor.position.x, actor.position.y, actor.position.z);
+      entry.rig.group.rotation.y = actor.rotationY;
+
+      const livePose = getLiveActorPose(actor.id);
+      const poseFrame =
+        livePose ??
+        (actor.motionClip && actor.motionClip.frames.length > 0
+          ? evaluateActorPoseAtTime(actor, state.timeline.currentTime)
+          : getRestPoseFrame(actor.pose, state.timeline.currentTime));
+      applyPoseToActorRig(entry.rig, poseFrame);
     });
     for (const [id, entry] of this.actorMeshes) {
       if (!activeActorIds.has(id)) {
-        this.scene.remove(entry.group);
+        this.scene.remove(entry.rig.group);
         this.actorMeshes.delete(id);
       }
     }
+
+    // Resolve live locked actor head position (so Subject Lock smoothly tracks crouching/moving actors)
+    const effectiveRig = this.resolveEffectiveRig(state.rig);
 
     // Sync House Lights / Ambient Dimmer
     this.hemiLight.intensity = state.houseLightIntensity * 1.15;
@@ -460,34 +486,52 @@ export class StageViewportEngine {
       this.rebuildDollyVisual(state.rig.dolly.points, state.rig.dolly.closed, state.rig.mode === 'dolly');
     }
 
-    // Evaluate Cinema Camera Rig
-    const evaluated = evaluateCameraRig(state.rig, state.timeline.currentTime);
-    const vFov = focalLengthToVerticalFovDeg(state.optics.focalLengthMm, state.optics.sensor);
+    // Resolve active camera frame (Edit Sequence multi-cam clip OR Live camera rig)
+    const activeCam = this.resolveActiveCameraFrame(state, effectiveRig);
+    const vFov = focalLengthToVerticalFovDeg(activeCam.focalLengthMm, activeCam.sensor);
     this.cinemaCam.fov = vFov;
-    this.cinemaCam.position.copy(evaluated.position);
-    this.cinemaCam.quaternion.copy(evaluated.quaternion);
+    this.cinemaCam.position.copy(activeCam.position);
+    this.cinemaCam.quaternion.copy(activeCam.quaternion);
     this.cinemaCam.updateProjectionMatrix();
 
-    const effectiveFocusFt = state.optics.autoFocusAim
-      ? Math.max(1.0, evaluated.focusDistToAimFt)
-      : state.optics.focusDistanceFt;
+    // Capture live camera decisions at 24fps when recording a Camera Take
+    if (state.camRecord.phase === 'recording' && state.timeline.playing) {
+      appendCameraCaptureSample(
+        {
+          pos: [activeCam.position.x, activeCam.position.y, activeCam.position.z],
+          quat: [
+            activeCam.quaternion.x,
+            activeCam.quaternion.y,
+            activeCam.quaternion.z,
+            activeCam.quaternion.w,
+          ],
+          aim: [activeCam.target.x, activeCam.target.y, activeCam.target.z],
+          focalLengthMm: activeCam.focalLengthMm,
+          focusDistanceFt: activeCam.focusDistanceFt,
+          tStop: activeCam.tStop,
+          sensor: activeCam.sensor,
+          aspectRatio: activeCam.aspectRatio,
+        },
+        state.timeline.currentTime
+      );
+    }
 
     // Update Camera Rig Gizmo + Frustum + Focus Plane
-    this.cameraGizmo.bodyGroup.position.copy(evaluated.position);
-    this.cameraGizmo.bodyGroup.quaternion.copy(evaluated.quaternion);
+    this.cameraGizmo.bodyGroup.position.copy(activeCam.position);
+    this.cameraGizmo.bodyGroup.quaternion.copy(activeCam.quaternion);
     this.cameraGizmo.updateFrustum(
-      state.optics.focalLengthMm,
-      state.optics.sensor,
-      state.optics.aspectRatio,
-      effectiveFocusFt
+      activeCam.focalLengthMm,
+      activeCam.sensor,
+      activeCam.aspectRatio,
+      activeCam.focusDistanceFt
     );
 
     // Update Aim Reticle
-    this.aimReticle.position.copy(evaluated.target);
+    this.aimReticle.position.copy(activeCam.target);
     const drop = this.aimReticle.getObjectByName('Aim_DropLine') as THREE.Line | undefined;
     if (drop) {
       const posAttr = drop.geometry.getAttribute('position') as THREE.BufferAttribute;
-      posAttr.setXYZ(1, 0, -evaluated.target.y, 0);
+      posAttr.setXYZ(1, 0, -activeCam.target.y, 0);
       posAttr.needsUpdate = true;
     }
 
@@ -502,7 +546,7 @@ export class StageViewportEngine {
       if (arm) {
         const attr = arm.geometry.getAttribute('position') as THREE.BufferAttribute;
         attr.setXYZ(0, state.rig.crane.baseX, 2.0, state.rig.crane.baseZ);
-        attr.setXYZ(1, evaluated.position.x, evaluated.position.y, evaluated.position.z);
+        attr.setXYZ(1, activeCam.position.x, activeCam.position.y, activeCam.position.z);
         attr.needsUpdate = true;
       }
     } else {
@@ -510,7 +554,7 @@ export class StageViewportEngine {
     }
 
     // Update Selection Ring
-    this.updateSelectionRing(state.selected, evaluated.position);
+    this.updateSelectionRing(state.selected, activeCam.position);
   }
 
   private rebuildDollyVisual(
@@ -609,13 +653,110 @@ export class StageViewportEngine {
     this.lastFrameMs = now;
 
     const store = useDirectorStore.getState();
-    if (store.timeline.playing) {
-      store.advanceTimeline(dt);
+    const isPlaying = store.timeline.playing;
+
+    if (isPlaying) {
+      // Start or resync Web Audio playback when play begins or user scrubs while playing
+      if (!this.wasPlaying) {
+        stageAudioEngine.playFrom(store.timeline.currentTime);
+        this.lastAudioSyncT = store.timeline.currentTime;
+      } else if (Math.abs(store.timeline.currentTime - this.lastAudioSyncT) > 0.25) {
+        stageAudioEngine.playFrom(store.timeline.currentTime);
+        this.lastAudioSyncT = store.timeline.currentTime;
+      }
+
+      let effectiveDt = dt;
+      if (stageAudioEngine.isPlaying()) {
+        const audioT = stageAudioEngine.getCurrentTime();
+        if (audioT !== null) {
+          const drift = audioT - (store.timeline.currentTime + dt);
+          if (Math.abs(drift) > 0.25) {
+            // Hard resync only on large jump (e.g., background tab resume)
+            effectiveDt = Math.max(0, Math.min(0.1, audioT - store.timeline.currentTime));
+          } else if (Math.abs(drift) > 0.015) {
+            // Gentle PLL rate nudge (±8% max) — eliminates AudioContext quantum freeze/jump judder
+            const nudge = Math.max(-dt * 0.08, Math.min(dt * 0.08, drift * 0.2));
+            effectiveDt = Math.max(0, dt + nudge);
+          }
+        }
+      }
+
+      store.advanceTimeline(effectiveDt);
+      const afterPlay = useDirectorStore.getState();
+      this.lastAudioSyncT = afterPlay.timeline.currentTime;
+
+      // Handle loop wrap-around for audio playback
+      if (afterPlay.timeline.playing && afterPlay.timeline.currentTime < store.timeline.currentTime - 0.5) {
+        stageAudioEngine.playFrom(afterPlay.timeline.currentTime);
+        this.lastAudioSyncT = afterPlay.timeline.currentTime;
+      } else if (!afterPlay.timeline.playing) {
+        stageAudioEngine.stop();
+      }
+    } else if (this.wasPlaying) {
+      stageAudioEngine.stop();
     }
+    this.wasPlaying = useDirectorStore.getState().timeline.playing;
 
     this.syncSceneWithStore();
     this.renderFrame();
   };
+
+  private resolveEffectiveRig(rig: ReturnType<typeof useDirectorStore.getState>['rig']) {
+    if (!rig.lockedActorId) return rig;
+    const entry = this.actorMeshes.get(rig.lockedActorId);
+    if (!entry) return rig;
+    entry.rig.group.updateWorldMatrix(true, true);
+    entry.rig.headAnchor.getWorldPosition(this.liveHeadWorldTemp);
+    return {
+      ...rig,
+      aimTarget: {
+        x: this.liveHeadWorldTemp.x,
+        y: Math.max(0.5, this.liveHeadWorldTemp.y - 0.1),
+        z: this.liveHeadWorldTemp.z,
+      },
+    };
+  }
+
+  private resolveActiveCameraFrame(
+    state: ReturnType<typeof useDirectorStore.getState>,
+    effectiveRig: ReturnType<typeof useDirectorStore.getState>['rig']
+  ) {
+    if (state.monitorMode === 'edit' && state.camRecord.phase === 'idle') {
+      const hit = evaluateSequenceAtTime(
+        state.cameraTracks,
+        state.cameraClips,
+        state.timeline.currentTime
+      );
+      if (hit) {
+        const s = hit.sample;
+        return {
+          position: new THREE.Vector3(s.pos[0], s.pos[1], s.pos[2]),
+          quaternion: new THREE.Quaternion(s.quat[0], s.quat[1], s.quat[2], s.quat[3]),
+          target: new THREE.Vector3(s.aim[0], s.aim[1], s.aim[2]),
+          focalLengthMm: s.focalLengthMm,
+          focusDistanceFt: s.focusDistanceFt,
+          tStop: s.tStop,
+          sensor: s.sensor,
+          aspectRatio: s.aspectRatio,
+        };
+      }
+    }
+
+    const evaluated = evaluateCameraRig(effectiveRig, state.timeline.currentTime);
+    const focusDistanceFt = state.optics.autoFocusAim
+      ? Math.max(1.0, evaluated.focusDistToAimFt)
+      : state.optics.focusDistanceFt;
+    return {
+      position: evaluated.position,
+      quaternion: evaluated.quaternion,
+      target: evaluated.target,
+      focalLengthMm: state.optics.focalLengthMm,
+      focusDistanceFt,
+      tStop: state.optics.tStop,
+      sensor: state.optics.sensor,
+      aspectRatio: state.optics.aspectRatio,
+    };
+  }
 
   private renderFrame(): void {
     const width = this.canvas.clientWidth;
@@ -640,10 +781,8 @@ export class StageViewportEngine {
     // --- PASS 2: RIGHT ALWAYS-ON CINEMA MONITOR (CoC DoF) ---
     this.showAllWallsSolid();
     const state = useDirectorStore.getState();
-    const evaluated = evaluateCameraRig(state.rig, state.timeline.currentTime);
-    const effectiveFocusFt = state.optics.autoFocusAim
-      ? Math.max(1.0, evaluated.focusDistToAimFt)
-      : state.optics.focusDistanceFt;
+    const effectiveRig = this.resolveEffectiveRig(state.rig);
+    const activeCam = this.resolveActiveCameraFrame(state, effectiveRig);
 
     this.cinemaCam.aspect = Math.max(0.1, rightW / height);
     this.cinemaCam.updateProjectionMatrix();
@@ -664,10 +803,10 @@ export class StageViewportEngine {
       this.dofMat.uniforms.tDepth.value = this.cinemaRT.depthTexture;
       this.dofMat.uniforms.uNear.value = this.cinemaCam.near;
       this.dofMat.uniforms.uFar.value = this.cinemaCam.far;
-      this.dofMat.uniforms.uFocalLengthMm.value = state.optics.focalLengthMm;
-      this.dofMat.uniforms.uTStop.value = state.optics.tStop;
-      this.dofMat.uniforms.uFocusDistanceFt.value = effectiveFocusFt;
-      this.dofMat.uniforms.uSensorHeightMm.value = SENSOR_GATES[state.optics.sensor].heightMm;
+      this.dofMat.uniforms.uFocalLengthMm.value = activeCam.focalLengthMm;
+      this.dofMat.uniforms.uTStop.value = activeCam.tStop;
+      this.dofMat.uniforms.uFocusDistanceFt.value = activeCam.focusDistanceFt;
+      this.dofMat.uniforms.uSensorHeightMm.value = SENSOR_GATES[activeCam.sensor].heightMm;
       this.dofMat.uniforms.uResolution.value.set(rtW, rtH);
       this.dofMat.uniforms.uDofEnabled.value = state.optics.dofEnabled ? 1.0 : 0.0;
       this.dofMat.uniforms.uFocusPeaking.value = state.optics.focusPeaking ? 1.0 : 0.0;
@@ -798,7 +937,7 @@ export class StageViewportEngine {
       this.aimReticle,
       ...this.dollyPins,
       ...Array.from(this.lightEntries.values()).map((x) => x.fixture),
-      ...Array.from(this.actorMeshes.values()).map((x) => x.group),
+      ...Array.from(this.actorMeshes.values()).map((x) => x.rig.group),
       ...Array.from(this.propMeshes.values()).map((x) => x.group),
     ];
 
@@ -888,7 +1027,7 @@ export class StageViewportEngine {
     this.raycaster.setFromCamera(ndc, this.cinemaCam);
     const targets: THREE.Object3D[] = [
       this.roomBundle.group,
-      ...Array.from(this.actorMeshes.values()).map((x) => x.group),
+      ...Array.from(this.actorMeshes.values()).map((x) => x.rig.group),
       ...Array.from(this.propMeshes.values()).map((x) => x.group),
     ];
     const hits = this.raycaster.intersectObjects(targets, true);
@@ -944,21 +1083,31 @@ export class StageViewportEngine {
     switch (this.activeDrag.kind) {
       case 'camera': {
         if (store.rig.mode === 'dolly' && !this.dragVertical) {
-          // Project dragged floor point onto closest dolly curve parameter u
+          // Project dragged floor point onto closest dolly curve parameter u with sub-step refinement
           const curve = buildDollyCurve(store.rig.dolly.points, store.rig.dolly.closed);
           if (curve) {
+            const closed = store.rig.dolly.closed;
+            const normU = (u: number) =>
+              closed ? ((u % 1) + 1) % 1 : Math.max(0, Math.min(1, u));
             let bestU = store.rig.dolly.progress;
             let bestDist = Infinity;
-            const steps = 60;
-            for (let i = 0; i <= steps; i++) {
-              const u = i / steps;
-              const p = curve.getPointAt(u);
-              const d = (p.x - hit.x) ** 2 + (p.z - hit.z) ** 2;
-              if (d < bestDist) {
-                bestDist = d;
-                bestU = u;
+
+            const searchRange = (minU: number, maxU: number, steps: number) => {
+              for (let i = 0; i <= steps; i++) {
+                const rawU = minU + ((maxU - minU) * i) / steps;
+                const u = normU(rawU);
+                const p = curve.getPointAt(u);
+                const d = (p.x - hit.x) ** 2 + (p.z - hit.z) ** 2;
+                if (d < bestDist) {
+                  bestDist = d;
+                  bestU = u;
+                }
               }
-            }
+            };
+
+            searchRange(0, 1, 60);
+            searchRange(bestU - 1 / 60, bestU + 1 / 60, 20);
+            searchRange(bestU - 1 / 600, bestU + 1 / 600, 20);
             store.setDollyProgress(bestU);
           }
         } else {
@@ -1046,7 +1195,14 @@ export class StageViewportEngine {
       this.spaceDown = true;
       if (!e.repeat) {
         e.preventDefault();
-        useDirectorStore.getState().togglePlay();
+        const st = useDirectorStore.getState();
+        if (st.mocap.phase === 'countdown' || st.mocap.phase === 'recording') {
+          window.dispatchEvent(new CustomEvent('director-stage:mocap-cancel-or-stop'));
+        } else if (st.camRecord.phase === 'countdown' || st.camRecord.phase === 'recording') {
+          window.dispatchEvent(new CustomEvent('director-stage:camrec-cancel-or-stop'));
+        } else {
+          st.togglePlay();
+        }
       }
       return;
     }
@@ -1097,7 +1253,11 @@ export class StageViewportEngine {
     }
 
     if (e.key === 'Backspace' || e.key === 'Delete') {
-      store.deleteSelected();
+      if (sel) {
+        store.deleteSelected();
+      } else if (store.selectedClipId) {
+        store.deleteCameraClip(store.selectedClipId);
+      }
       return;
     }
 
@@ -1141,6 +1301,7 @@ export class StageViewportEngine {
 
   public dispose(): void {
     this.disposed = true;
+    stageAudioEngine.stop();
     cancelAnimationFrame(this.rafId);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;

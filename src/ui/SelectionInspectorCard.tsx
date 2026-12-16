@@ -1,17 +1,20 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Box,
   Copy,
+  Eraser,
   LampFloor,
   Lock,
   Sparkles,
   Sun,
   Trash2,
   Unlock,
+  Video,
   X,
 } from 'lucide-react';
 import { useDirectorStore } from '../state/store';
 import { CHARACTER_SWATCHES } from '../engine/props';
+import { MocapPanel } from './MocapPanel';
 
 export const SelectionInspectorCard: React.FC = () => {
   const selected = useDirectorStore((s) => s.selected);
@@ -30,6 +33,10 @@ export const SelectionInspectorCard: React.FC = () => {
   const updateLight = useDirectorStore((s) => s.updateLight);
   const deleteLight = useDirectorStore((s) => s.deleteLight);
   const duplicateSelected = useDirectorStore((s) => s.duplicateSelected);
+  const smoothActorMotion = useDirectorStore((s) => s.smoothActorMotion);
+  const clearActorMotion = useDirectorStore((s) => s.clearActorMotion);
+
+  const [mocapActorId, setMocapActorId] = useState<string | null>(null);
 
   const actor =
     selected?.kind === 'actor' ? actors.find((a) => a.id === selected.id) ?? null : null;
@@ -39,11 +46,20 @@ export const SelectionInspectorCard: React.FC = () => {
     selected?.kind === 'light' ? lights.find((l) => l.id === selected.id) ?? null : null;
 
   const isVisible = Boolean(actor || prop || light);
+  const mocapOpen = Boolean(actor && mocapActorId === actor.id);
+
+  // Close mocap automatically if selection changes away from the active actor
+  useEffect(() => {
+    if (mocapActorId && (!actor || actor.id !== mocapActorId)) {
+      setMocapActorId(null);
+    }
+  }, [actor, mocapActorId]);
 
   useEffect(() => {
     if (!isVisible) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        setMocapActorId(null);
         setSelected(null);
       }
     };
@@ -55,7 +71,7 @@ export const SelectionInspectorCard: React.FC = () => {
 
   return (
     <div
-      className="selection-inspector-card"
+      className={`selection-inspector-card ${mocapOpen ? 'mocap-expanded' : ''}`}
       role="region"
       aria-label="Selected Object Inspector"
       onPointerDown={(e) => e.stopPropagation()}
@@ -124,6 +140,32 @@ export const SelectionInspectorCard: React.FC = () => {
             </button>
           </div>
 
+          <div className="inspector-pose-row" aria-label="Hand Prop">
+            <button
+              className={`hw-mini-btn ${(actor.handProp ?? 'none') === 'none' ? 'active-ivory' : ''}`}
+              style={{ flex: 1 }}
+              onClick={() => updateActor(actor.id, { handProp: 'none' })}
+            >
+              Empty
+            </button>
+            <button
+              className={`hw-mini-btn ${actor.handProp === 'paintbrush_right' ? 'active-ivory' : ''}`}
+              style={{ flex: 1 }}
+              onClick={() => updateActor(actor.id, { handProp: 'paintbrush_right' })}
+              title="Attach paintbrush to actor's right hand"
+            >
+              Brush R
+            </button>
+            <button
+              className={`hw-mini-btn ${actor.handProp === 'paintbrush_left' ? 'active-ivory' : ''}`}
+              style={{ flex: 1 }}
+              onClick={() => updateActor(actor.id, { handProp: 'paintbrush_left' })}
+              title="Attach paintbrush to actor's left hand"
+            >
+              Brush L
+            </button>
+          </div>
+
           <div className="slider-row">
             <label>
               <span>Rotate / Facing</span>
@@ -161,6 +203,46 @@ export const SelectionInspectorCard: React.FC = () => {
               />
               <span>+</span>
             </label>
+          </div>
+
+          <div className="mocap-section">
+            {actor.motionClip && actor.motionClip.frames.length > 0 && (
+              <div className="mocap-clip-row">
+                <span className="mocap-clip-meta">
+                  Motion {actor.motionClip.durationSec.toFixed(1)}s ·{' '}
+                  {actor.motionClip.frames.length}f
+                </span>
+                <div className="top-group">
+                  <button
+                    className="hw-mini-btn"
+                    onClick={() => smoothActorMotion(actor.id)}
+                    title="Smooth recorded body motion"
+                  >
+                    <Sparkles size={10} />
+                  </button>
+                  <button
+                    className="hw-mini-btn"
+                    onClick={() => clearActorMotion(actor.id)}
+                    title="Clear recorded body motion"
+                  >
+                    <Eraser size={10} />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {mocapOpen ? (
+              <MocapPanel actor={actor} onClose={() => setMocapActorId(null)} />
+            ) : (
+              <button
+                className="hw-mini-btn mocap-open-btn"
+                onClick={() => setMocapActorId(actor.id)}
+                title="Turn on webcam to puppeteer and record body movements for this actor"
+              >
+                <Video size={11} />
+                <span>{actor.motionClip ? 'Re-record Webcam Mocap' : 'Webcam Mocap'}</span>
+              </button>
+            )}
           </div>
         </>
       )}

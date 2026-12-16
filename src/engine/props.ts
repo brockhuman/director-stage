@@ -11,6 +11,7 @@ import type {
 } from '../types/scene';
 import { ROOM_SPEC } from '../types/scene';
 import { ASPECT_RATIOS, focalLengthToVerticalFovDeg } from './optics';
+import { buildArticulatedActorGroup } from './actorRig';
 
 export function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -175,84 +176,17 @@ export function buildFloorGridGroup(): THREE.Group {
 }
 
 /**
- * Ultra-minimal rigid clay figure (~5.8 ft standing / ~4.1 ft sitting) with clear nose/visor facing +Z.
+ * Articulated matte-clay figure (~5.7 ft standing / ~4.5 ft sitting) with clear nose/visor facing +Z.
  */
 export function buildActorGroup(actor: ActorItem, index = 0): THREE.Group {
-  const group = new THREE.Group();
-  const safeLabel = actor.label.trim().replace(/[^a-zA-Z0-9_-]+/g, '_') || `Actor_${index + 1}`;
-  group.name = safeLabel.startsWith('Actor_') ? safeLabel : `Actor_${safeLabel}`;
-  group.userData = { entityKind: 'actor', entityId: actor.id };
-
-  const swatchHex = actor.color || CHARACTER_SWATCHES[index % CHARACTER_SWATCHES.length];
-  const accentColor = new THREE.Color(swatchHex);
-  const tintedBodyColor = new THREE.Color(0xe5ddd1).lerp(accentColor, 0.22);
-
-  const bodyMat = createClayMaterial(tintedBodyColor.getHex(), 0.88);
-  const darkClayMat = createClayMaterial(0xcbc2b5, 0.9);
-  const collarMat = createClayMaterial(accentColor.getHex(), 0.82);
-
-  const addPart = (geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number, rx = 0) => {
-    const m = new THREE.Mesh(geo, mat);
-    m.position.set(x, y, z);
-    m.rotation.x = rx;
-    m.castShadow = true;
-    m.receiveShadow = true;
-    group.add(m);
-    return m;
-  };
-
-  // Base disk
-  addPart(new THREE.CylinderGeometry(0.68, 0.72, 0.08, 20), darkClayMat, 0, 0.04, 0);
-
-  if (actor.pose === 'standing') {
-    // Legs
-    addPart(new THREE.CylinderGeometry(0.14, 0.12, 2.55, 12), bodyMat, -0.22, 1.32, 0);
-    addPart(new THREE.CylinderGeometry(0.14, 0.12, 2.55, 12), bodyMat, 0.22, 1.32, 0);
-    // Pelvis / Hips
-    addPart(new THREE.CylinderGeometry(0.42, 0.38, 0.45, 16), bodyMat, 0, 2.75, 0);
-    // Torso
-    addPart(new THREE.CylinderGeometry(0.5, 0.38, 1.75, 16), bodyMat, 0, 3.8, 0);
-    // Subtle shoulder arms
-    addPart(new THREE.CylinderGeometry(0.11, 0.09, 1.65, 10), bodyMat, -0.62, 3.7, 0);
-    addPart(new THREE.CylinderGeometry(0.11, 0.09, 1.65, 10), bodyMat, 0.62, 3.7, 0);
-    // Collar ring
-    addPart(new THREE.CylinderGeometry(0.28, 0.34, 0.16, 16), collarMat, 0, 4.72, 0);
-    // Head (~5.35ft eyeline, top ~5.8ft)
-    addPart(new THREE.SphereGeometry(0.42, 18, 14), bodyMat, 0, 5.32, 0);
-    // Clear facing nose / visor wedge (+Z)
-    addPart(new THREE.ConeGeometry(0.14, 0.34, 8), collarMat, 0, 5.3, 0.46, Math.PI / 2);
-  } else {
-    // Sitting (~4.1 ft total, ~3.75 ft eyeline)
-    // Lower legs (vertical, forward)
-    addPart(new THREE.CylinderGeometry(0.13, 0.11, 1.55, 12), bodyMat, -0.22, 0.82, 0.62);
-    addPart(new THREE.CylinderGeometry(0.13, 0.11, 1.55, 12), bodyMat, 0.22, 0.82, 0.62);
-    // Thighs (horizontal)
-    addPart(new THREE.CylinderGeometry(0.15, 0.14, 1.05, 12), bodyMat, -0.22, 1.56, 0.16, Math.PI / 2);
-    addPart(new THREE.CylinderGeometry(0.15, 0.14, 1.05, 12), bodyMat, 0.22, 1.56, 0.16, Math.PI / 2);
-    // Pelvis
-    addPart(new THREE.CylinderGeometry(0.44, 0.4, 0.4, 16), bodyMat, 0, 1.65, -0.15);
-    // Torso
-    addPart(new THREE.CylinderGeometry(0.48, 0.38, 1.55, 16), bodyMat, 0, 2.55, -0.18);
-    // Arms resting
-    addPart(new THREE.CylinderGeometry(0.11, 0.09, 1.15, 10), bodyMat, -0.58, 2.45, -0.02, -0.35);
-    addPart(new THREE.CylinderGeometry(0.11, 0.09, 1.15, 10), bodyMat, 0.58, 2.45, -0.02, -0.35);
-    // Collar ring
-    addPart(new THREE.CylinderGeometry(0.28, 0.34, 0.15, 16), collarMat, 0, 3.35, -0.18);
-    // Head (~3.75ft eyeline)
-    addPart(new THREE.SphereGeometry(0.41, 18, 14), bodyMat, 0, 3.82, -0.16);
-    // Facing nose wedge (+Z)
-    addPart(new THREE.ConeGeometry(0.14, 0.34, 8), collarMat, 0, 3.8, 0.3, Math.PI / 2);
-  }
-
-  group.position.set(actor.position.x, actor.position.y, actor.position.z);
-  group.rotation.y = actor.rotationY;
-  return group;
+  return buildArticulatedActorGroup(actor, index).group;
 }
 
 export const PROP_LABELS: Record<PropKind, string> = {
   table: 'Table',
   chair: 'Chair',
   sofa: 'Sofa',
+  easel: 'Easel & Canvas',
   potted_plant: 'Potted Plant',
   floor_lamp: 'Floor Lamp',
   bookshelf: 'Bookshelf',
@@ -357,6 +291,63 @@ export function buildPropGroup(prop: PropItem): THREE.Group {
       addBox(sw, 1.55, 0.55, 0, 1.9, -sd / 2 + 0.28, primaryMat);
       addBox(0.5, 1.1, sd, -sw / 2 + 0.25, 1.65, 0, primaryMat);
       addBox(0.5, 1.1, sd, sw / 2 - 0.25, 1.65, 0, primaryMat);
+      break;
+    }
+    case 'easel': {
+      // Classic studio A-frame matte-clay easel (~5.6 ft tall) with upright slightly tilted canvas facing +Z
+      const canvasMat = createClayMaterial(0xede8df, 0.94);
+      const woodMat = createClayMaterial(0xb49e87, 0.88);
+      const tilt = -0.15; // ~8.5 deg lean back
+
+      // Front left & right angled A-frame legs
+      const legL = addBox(0.11, 5.7, 0.11, -0.78, 2.78, 0.16, woodMat);
+      legL.rotation.z = -0.11;
+      legL.rotation.x = tilt;
+
+      const legR = addBox(0.11, 5.7, 0.11, 0.78, 2.78, 0.16, woodMat);
+      legR.rotation.z = 0.11;
+      legR.rotation.x = tilt;
+
+      // Center vertical mast
+      const mast = addBox(0.12, 5.5, 0.11, 0, 2.85, 0.12, woodMat);
+      mast.rotation.x = tilt;
+
+      // Rear tripod support leg
+      const rearLeg = addBox(0.11, 5.4, 0.11, 0, 2.55, -0.92, woodMat);
+      rearLeg.rotation.x = 0.34;
+
+      // Horizontal canvas ledge tray (~2.65 ft height, ideal for seated or standing painter)
+      const ledge = addBox(2.55, 0.12, 0.32, 0, 2.65, 0.26, woodMat);
+      ledge.rotation.x = tilt;
+
+      // Upright stretched canvas resting on the ledge
+      const canvasGroup = new THREE.Group();
+      canvasGroup.position.set(0, 4.05, 0.08);
+      canvasGroup.rotation.x = tilt;
+
+      const cw = 2.4;
+      const ch = 2.8;
+      const canvasBoard = new THREE.Mesh(new THREE.BoxGeometry(cw, ch, 0.1), canvasMat);
+      canvasBoard.castShadow = true;
+      canvasBoard.receiveShadow = true;
+      canvasGroup.add(canvasBoard);
+
+      // Subtle top/bottom/side beveled clay stretcher frame
+      const frameThick = 0.08;
+      const frameDepth = 0.13;
+      const addFrameBar = (fw: number, fh: number, fx: number, fy: number) => {
+        const bar = new THREE.Mesh(new THREE.BoxGeometry(fw, fh, frameDepth), accentMat);
+        bar.position.set(fx, fy, 0);
+        bar.castShadow = true;
+        bar.receiveShadow = true;
+        canvasGroup.add(bar);
+      };
+      addFrameBar(cw + frameThick, frameThick, 0, ch / 2);
+      addFrameBar(cw + frameThick, frameThick, 0, -ch / 2);
+      addFrameBar(frameThick, ch, -cw / 2, 0);
+      addFrameBar(frameThick, ch, cw / 2, 0);
+
+      group.add(canvasGroup);
       break;
     }
     case 'potted_plant': {

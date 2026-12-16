@@ -1,17 +1,25 @@
 import { create } from 'zustand';
 import type {
   ActorItem,
+  ActorMotionClip,
   AspectRatioPreset,
+  AudioSessionState,
+  AudioTrackMeta,
   AutomationGroup,
   AutomationLaneId,
   AutomationMode,
+  CameraClip,
   CameraOpticsState,
+  CameraRecordState,
+  CameraTrack,
   DirectorProjectFile,
   DirectorSceneSnapshot,
   FramingPreset,
   KeyLightState,
   LightItem,
   LightKind,
+  MocapSessionState,
+  MonitorMode,
   PropItem,
   PropKind,
   RigMode,
@@ -33,6 +41,39 @@ import {
 } from '../engine/automation';
 import { getActorEyelineY, solveFramingPreset } from '../engine/optics';
 import { CHARACTER_SWATCHES, LIGHT_KIND_LABELS, PROP_LABELS } from '../engine/props';
+import { smoothActorMotionClip } from '../engine/actorMotion';
+import { clearAllLiveActorPoses, clearLiveActorPose } from '../engine/livePoseRegistry';
+import {
+  createDefaultCameraTracks,
+  splitCameraClipAtTime,
+  trimCameraClip as trimCameraClipMath,
+} from '../engine/cameraClips';
+import { stageAudioEngine } from '../engine/audioEngine';
+
+export const INITIAL_MOCAP_STATE: MocapSessionState = {
+  activeActorId: null,
+  phase: 'idle',
+  countdownRemaining: 0,
+  trackingMode: 'none',
+  recordedFramesCount: 0,
+  error: null,
+};
+
+export const INITIAL_CAM_RECORD_STATE: CameraRecordState = {
+  phase: 'idle',
+  countdownRemaining: 0,
+  targetTrackId: null,
+  recordedFramesCount: 0,
+};
+
+export const INITIAL_AUDIO_STATE: AudioSessionState = {
+  name: null,
+  durationSec: 0,
+  peaks: [],
+  volume: 0.85,
+  muted: false,
+  missingRelinkName: null,
+};
 
 const STORAGE_KEY = 'director-stage:v1';
 const MAX_UNDO_STEPS = 50;
@@ -190,6 +231,10 @@ export function createStarterSnapshot(): DirectorSceneSnapshot {
     optics,
     rig,
     timeline,
+    cameraTracks: createDefaultCameraTracks(),
+    cameraClips: [],
+    monitorMode: 'live',
+    audioMeta: null,
   };
 }
 
@@ -204,6 +249,8 @@ export function migrateSnapshot(parsed: LegacyProjectInput): DirectorSceneSnapsh
   const actors: ActorItem[] = parsed.actors.map((a, idx) => ({
     ...a,
     color: a.color || CHARACTER_SWATCHES[idx % CHARACTER_SWATCHES.length],
+    handProp: a.handProp ?? 'none',
+    motionClip: a.motionClip ?? null,
   }));
 
   let props: PropItem[] = Array.isArray(parsed.props) ? [...parsed.props] : [...starter.props];
@@ -264,6 +311,13 @@ export function migrateSnapshot(parsed: LegacyProjectInput): DirectorSceneSnapsh
       playing: false,
       lanes: { ...createEmptyLanes(), ...(parsed.timeline?.lanes ?? {}) },
     },
+    cameraTracks:
+      Array.isArray(parsed.cameraTracks) && parsed.cameraTracks.length > 0
+        ? parsed.cameraTracks
+        : createDefaultCameraTracks(),
+    cameraClips: Array.isArray(parsed.cameraClips) ? parsed.cameraClips : [],
+    monitorMode: parsed.monitorMode === 'edit' ? 'edit' : 'live',
+    audioMeta: parsed.audioMeta ?? null,
   };
 }
 
@@ -299,6 +353,10 @@ function extractSnapshot(s: DirectorSceneSnapshot): DirectorSceneSnapshot {
     optics: s.optics,
     rig: s.rig,
     timeline: { ...s.timeline, playing: false },
+    cameraTracks: s.cameraTracks ?? createDefaultCameraTracks(),
+    cameraClips: s.cameraClips ?? [],
+    monitorMode: s.monitorMode ?? 'live',
+    audioMeta: s.audioMeta ?? null,
   });
 }
 
@@ -314,11 +372,20 @@ function sanitizeSelection(
 }
 
 export interface DirectorStoreState extends DirectorSceneSnapshot {
+  cameraTracks: CameraTrack[];
+  cameraClips: CameraClip[];
+  monitorMode: MonitorMode;
+  audioMeta: AudioTrackMeta | null;
+
   selected: SelectedEntity;
+  selectedClipId: string | null;
   clickToFocusMode: boolean;
   activeGestureLanes: Set<AutomationLaneId>;
   lastRecordTime: number | null;
   snapshotRequestId: number;
+  mocap: MocapSessionState;
+  camRecord: CameraRecordState;
+  audio: AudioSessionState;
 
   // Undo / Redo & Internal Clipboard (non-persisted)
   undoPast: DirectorSceneSnapshot[];
@@ -333,6 +400,30 @@ export interface DirectorStoreState extends DirectorSceneSnapshot {
   setSelected: (sel: SelectedEntity) => void;
   setTakeName: (name: string) => void;
   setClickToFocusMode: (enabled: boolean) => void;
+
+  // Webcam Mocap (non-persisted session + undoable actor motion clips)
+  setMocapState: (patch: Partial<MocapSessionState>) => void;
+  stopMocap: () => void;
+  setActorMotionClip: (id: string, clip: ActorMotionClip | null) => void;
+  smoothActorMotion: (id: string) => void;
+  clearActorMotion: (id: string) => void;
+
+  // Multi-Track Camera NLE & Audio Track
+  setMonitorMode: (mode: MonitorMode) => void;
+  setSelectedClipId: (id: string | null) => void;
+  setCamRecordState: (patch: Partial<CameraRecordState>) => void;
+  addCameraTrack: () => string;
+  toggleCameraTrackMute: (trackId: string) => void;
+  findNextRecordTrackId: () => string;
+  addCameraClip: (clip: CameraClip) => void;
+  moveCameraClip: (clipId: string, startSec: number, trackId: string) => void;
+  trimCameraClip: (clipId: string, startSec: number, endSec: number) => void;
+  splitSelectedClipAtPlayhead: () => boolean;
+  deleteCameraClip: (clipId: string) => void;
+  setAudioLoaded: (name: string, durationSec: number, peaks: number[]) => void;
+  clearAudioTrack: () => void;
+  setAudioVolume: (volume: number) => void;
+  toggleAudioMute: () => void;
 
   // History & Clipboard
   beginUndoBatch: () => void;
@@ -476,11 +567,22 @@ const initial = loadSavedSnapshot() ?? createStarterSnapshot();
 
 export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
   ...initial,
+  cameraTracks: initial.cameraTracks ?? createDefaultCameraTracks(),
+  cameraClips: initial.cameraClips ?? [],
+  monitorMode: initial.monitorMode ?? 'live',
+  audioMeta: initial.audioMeta ?? null,
   selected: null,
+  selectedClipId: null,
   clickToFocusMode: false,
   activeGestureLanes: new Set<AutomationLaneId>(),
   lastRecordTime: null,
   snapshotRequestId: 0,
+  mocap: { ...INITIAL_MOCAP_STATE },
+  camRecord: { ...INITIAL_CAM_RECORD_STATE },
+  audio: {
+    ...INITIAL_AUDIO_STATE,
+    missingRelinkName: initial.audioMeta?.name ?? null,
+  },
 
   undoPast: [],
   undoFuture: [],
@@ -493,6 +595,218 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
   setSelected: (selected) => set({ selected }),
   setTakeName: (takeName) => set({ takeName }),
   setClickToFocusMode: (clickToFocusMode) => set({ clickToFocusMode }),
+
+  setMocapState: (patch) =>
+    set((s) => ({
+      mocap: { ...s.mocap, ...patch },
+    })),
+
+  stopMocap: () =>
+    set((s) => {
+      if (s.mocap.activeActorId) {
+        clearLiveActorPose(s.mocap.activeActorId);
+      } else {
+        clearAllLiveActorPoses();
+      }
+      return { mocap: { ...INITIAL_MOCAP_STATE } };
+    }),
+
+  setActorMotionClip: (id, clip) =>
+    set((s) => ({
+      ...buildUndoPatch(s),
+      actors: s.actors.map((a) => (a.id === id ? { ...a, motionClip: clip } : a)),
+    })),
+
+  smoothActorMotion: (id) =>
+    set((s) => {
+      const target = s.actors.find((a) => a.id === id);
+      if (!target?.motionClip || target.motionClip.frames.length <= 2) return s;
+      return {
+        ...buildUndoPatch(s),
+        actors: s.actors.map((a) =>
+          a.id === id && a.motionClip
+            ? { ...a, motionClip: smoothActorMotionClip(a.motionClip, 2) }
+            : a
+        ),
+      };
+    }),
+
+  clearActorMotion: (id) =>
+    set((s) => ({
+      ...buildUndoPatch(s),
+      actors: s.actors.map((a) => (a.id === id ? { ...a, motionClip: null } : a)),
+    })),
+
+  setMonitorMode: (monitorMode) => set({ monitorMode }),
+  setSelectedClipId: (selectedClipId) => set({ selectedClipId }),
+  setCamRecordState: (patch) =>
+    set((s) => ({
+      camRecord: { ...s.camRecord, ...patch },
+    })),
+
+  addCameraTrack: () => {
+    const cur = get().cameraTracks;
+    const nextNum = cur.length + 1;
+    const id = `v${nextNum}_${Date.now().toString(36)}`;
+    set((s) => ({
+      ...buildUndoPatch(s),
+      cameraTracks: [...s.cameraTracks, { id, name: `V${nextNum}`, muted: false }],
+    }));
+    return id;
+  },
+
+  toggleCameraTrackMute: (trackId) =>
+    set((s) => ({
+      ...buildUndoPatch(s),
+      cameraTracks: s.cameraTracks.map((tr) =>
+        tr.id === trackId ? { ...tr, muted: !tr.muted } : tr
+      ),
+    })),
+
+  findNextRecordTrackId: () => {
+    const s = get();
+    // Pick the lowest V-track that has no clip starting near 00:00 (or empty track), else create a new V-track
+    for (const tr of s.cameraTracks) {
+      const hasClip = s.cameraClips.some((c) => c.trackId === tr.id);
+      if (!hasClip) return tr.id;
+    }
+    return get().addCameraTrack();
+  },
+
+  addCameraClip: (clip) =>
+    set((s) => {
+      let tracks = s.cameraTracks;
+      if (!tracks.some((t) => t.id === clip.trackId)) {
+        const nextNum = tracks.length + 1;
+        tracks = [...tracks, { id: clip.trackId, name: `V${nextNum}`, muted: false }];
+      }
+      return {
+        ...buildUndoPatch(s),
+        cameraTracks: tracks,
+        cameraClips: [...s.cameraClips, clip],
+        selectedClipId: clip.id,
+        monitorMode: 'edit',
+      };
+    }),
+
+  moveCameraClip: (clipId, startSec, trackId) =>
+    set((s) => {
+      const target = s.cameraClips.find((c) => c.id === clipId);
+      if (!target) return s;
+      const len = target.endSec - target.startSec;
+      const maxStart = Math.max(0, s.timeline.durationSec - len);
+      const clampedStart = Math.max(0, Math.min(maxStart, startSec));
+      const roundedStart = Math.round(clampedStart * 1000) / 1000;
+      const roundedEnd = Math.round((roundedStart + len) * 1000) / 1000;
+      return {
+        ...buildUndoPatch(s, `nle:move:${clipId}`),
+        cameraClips: s.cameraClips.map((c) =>
+          c.id === clipId
+            ? { ...c, startSec: roundedStart, endSec: roundedEnd, trackId }
+            : c
+        ),
+      };
+    }),
+
+  trimCameraClip: (clipId, startSec, endSec) =>
+    set((s) => ({
+      ...buildUndoPatch(s, `nle:trim:${clipId}`),
+      cameraClips: s.cameraClips.map((c) =>
+        c.id === clipId
+          ? trimCameraClipMath(c, startSec, endSec, s.timeline.durationSec)
+          : c
+      ),
+    })),
+
+  splitSelectedClipAtPlayhead: () => {
+    const s = get();
+    const t = s.timeline.currentTime;
+    // Prefer explicitly selected clip; otherwise find topmost unmuted clip under playhead
+    let target = s.selectedClipId
+      ? s.cameraClips.find((c) => c.id === s.selectedClipId) ?? null
+      : null;
+    if (!target || t <= target.startSec + 0.15 || t >= target.endSec - 0.15) {
+      for (let i = s.cameraTracks.length - 1; i >= 0; i--) {
+        const tr = s.cameraTracks[i];
+        if (tr.muted) continue;
+        const hit = s.cameraClips.find(
+          (c) => c.trackId === tr.id && t > c.startSec + 0.15 && t < c.endSec - 0.15
+        );
+        if (hit) {
+          target = hit;
+          break;
+        }
+      }
+    }
+    if (!target) return false;
+    const rightId = nextId('camclip');
+    const split = splitCameraClipAtTime(target, t, rightId);
+    if (!split) return false;
+    const [left, right] = split;
+    set((cur) => ({
+      ...buildUndoPatch(cur),
+      cameraClips: cur.cameraClips.flatMap((c) => (c.id === target!.id ? [left, right] : [c])),
+      selectedClipId: right.id,
+    }));
+    return true;
+  },
+
+  deleteCameraClip: (clipId) =>
+    set((s) => ({
+      ...buildUndoPatch(s),
+      cameraClips: s.cameraClips.filter((c) => c.id !== clipId),
+      selectedClipId: s.selectedClipId === clipId ? null : s.selectedClipId,
+    })),
+
+  setAudioLoaded: (name, durationSec, peaks) =>
+    set((s) => {
+      const clampedDur = Math.max(1, Number(durationSec.toFixed(2)));
+      return {
+        audio: {
+          ...s.audio,
+          name,
+          durationSec: clampedDur,
+          peaks,
+          missingRelinkName: null,
+        },
+        audioMeta: { name, durationSec: clampedDur },
+        timeline: {
+          ...s.timeline,
+          durationSec: clampedDur,
+          currentTime: 0,
+          playing: false,
+        },
+      };
+    }),
+
+  clearAudioTrack: () => {
+    stageAudioEngine.clear();
+    set((s) => ({
+      audio: { ...INITIAL_AUDIO_STATE, volume: s.audio.volume, muted: s.audio.muted },
+      audioMeta: null,
+      timeline: {
+        ...s.timeline,
+        durationSec: [5, 10, 20, 30].includes(s.timeline.durationSec)
+          ? s.timeline.durationSec
+          : 10,
+        currentTime: Math.min(s.timeline.currentTime, 10),
+        playing: false,
+      },
+    }));
+  },
+
+  setAudioVolume: (volume) => {
+    const clamped = Math.max(0, Math.min(1, volume));
+    stageAudioEngine.setVolume(clamped);
+    set((s) => ({ audio: { ...s.audio, volume: clamped } }));
+  },
+
+  toggleAudioMute: () =>
+    set((s) => {
+      const nextMuted = !s.audio.muted;
+      stageAudioEngine.setMuted(nextMuted);
+      return { audio: { ...s.audio, muted: nextMuted } };
+    }),
 
   beginUndoBatch: () =>
     set({
@@ -773,12 +1087,17 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
     }),
 
   deleteActor: (id) =>
-    set((s) => ({
-      ...buildUndoPatch(s),
-      actors: s.actors.filter((a) => a.id !== id),
-      rig: s.rig.lockedActorId === id ? { ...s.rig, lockedActorId: null } : s.rig,
-      selected: s.selected?.kind === 'actor' && s.selected.id === id ? null : s.selected,
-    })),
+    set((s) => {
+      const clearingMocap = s.mocap.activeActorId === id;
+      if (clearingMocap) clearLiveActorPose(id);
+      return {
+        ...buildUndoPatch(s),
+        actors: s.actors.filter((a) => a.id !== id),
+        rig: s.rig.lockedActorId === id ? { ...s.rig, lockedActorId: null } : s.rig,
+        selected: s.selected?.kind === 'actor' && s.selected.id === id ? null : s.selected,
+        mocap: clearingMocap ? { ...INITIAL_MOCAP_STATE } : s.mocap,
+      };
+    }),
 
   lockCameraToActor: (id) =>
     set((s) => {
@@ -933,11 +1252,14 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       }
       if (sel.kind === 'actor') {
         const lockedActorId = s.rig.lockedActorId === sel.id ? null : s.rig.lockedActorId;
+        const clearingMocap = s.mocap.activeActorId === sel.id;
+        if (clearingMocap) clearLiveActorPose(sel.id);
         return {
           ...undoPatch,
           actors: s.actors.filter((a) => a.id !== sel.id),
           rig: { ...s.rig, lockedActorId },
           selected: null,
+          mocap: clearingMocap ? { ...INITIAL_MOCAP_STATE } : s.mocap,
         };
       }
       if (sel.kind === 'light') {
@@ -1251,12 +1573,14 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
   advanceTimeline: (dtSec) =>
     set((s) => {
       if (!s.timeline.playing) return s;
+      const isSinglePassRecording =
+        s.mocap.phase === 'recording' || s.camRecord.phase === 'recording';
       const prevT = s.lastRecordTime ?? s.timeline.currentTime;
       let nextT = s.timeline.currentTime + dtSec;
       let stillPlaying: boolean = s.timeline.playing;
 
       if (nextT >= s.timeline.durationSec) {
-        if (s.timeline.loop) {
+        if (s.timeline.loop && !isSinglePassRecording) {
           nextT = nextT % s.timeline.durationSec;
         } else {
           nextT = s.timeline.durationSec;
@@ -1267,30 +1591,32 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       const nextLanes = { ...s.timeline.lanes };
       const writingLanes = new Set<AutomationLaneId>();
 
-      (Object.keys(nextLanes) as AutomationLaneId[]).forEach((id) => {
-        const lane = nextLanes[id];
-        const mode = resolveLaneMode(s.timeline, lane.group);
-        const shouldWrite =
-          mode === 'write' || (mode === 'touch' && s.activeGestureLanes.has(id));
-        if (shouldWrite) {
-          const relevant =
-            mode === 'touch' ||
-            id.startsWith('aim.') ||
-            id.startsWith('lens.') ||
-            id === 'rig.height' ||
-            id === 'rig.roll' ||
-            (s.rig.mode === 'tripod' && (id === 'rig.posX' || id === 'rig.posZ')) ||
-            (s.rig.mode === 'dolly' && id === 'rig.dollyU') ||
-            (s.rig.mode === 'orbit' && id === 'rig.orbitAzimuth') ||
-            (s.rig.mode === 'crane' && (id === 'rig.craneSwing' || id === 'rig.craneBoom'));
+      if (!isSinglePassRecording) {
+        (Object.keys(nextLanes) as AutomationLaneId[]).forEach((id) => {
+          const lane = nextLanes[id];
+          const mode = resolveLaneMode(s.timeline, lane.group);
+          const shouldWrite =
+            mode === 'write' || (mode === 'touch' && s.activeGestureLanes.has(id));
+          if (shouldWrite) {
+            const relevant =
+              mode === 'touch' ||
+              id.startsWith('aim.') ||
+              id.startsWith('lens.') ||
+              id === 'rig.height' ||
+              id === 'rig.roll' ||
+              (s.rig.mode === 'tripod' && (id === 'rig.posX' || id === 'rig.posZ')) ||
+              (s.rig.mode === 'dolly' && id === 'rig.dollyU') ||
+              (s.rig.mode === 'orbit' && id === 'rig.orbitAzimuth') ||
+              (s.rig.mode === 'crane' && (id === 'rig.craneSwing' || id === 'rig.craneBoom'));
 
-          if (relevant) {
-            writingLanes.add(id);
-            const liveVal = readLiveLaneValue(s, id);
-            nextLanes[id] = recordLaneSample(lane, nextT, liveVal, prevT, s.timeline.durationSec);
+            if (relevant) {
+              writingLanes.add(id);
+              const liveVal = readLiveLaneValue(s, id);
+              nextLanes[id] = recordLaneSample(lane, nextT, liveVal, prevT, s.timeline.durationSec);
+            }
           }
-        }
-      });
+        });
+      }
 
       const nextTimeline: TimelineState = {
         ...s.timeline,
@@ -1369,6 +1695,10 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       optics: s.optics,
       rig: s.rig,
       timeline: { ...s.timeline, playing: false },
+      cameraTracks: s.cameraTracks,
+      cameraClips: s.cameraClips,
+      monitorMode: s.monitorMode,
+      audioMeta: s.audioMeta,
     };
   },
 
@@ -1383,7 +1713,25 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       const parsed = JSON.parse(raw) as LegacyProjectInput;
       const migrated = migrateSnapshot(parsed);
       if (!migrated) return false;
-      set((s) => ({ ...buildUndoPatch(s), ...migrated, selected: null }));
+      set((s) => ({
+        ...buildUndoPatch(s),
+        ...migrated,
+        cameraTracks: migrated.cameraTracks ?? createDefaultCameraTracks(),
+        cameraClips: migrated.cameraClips ?? [],
+        monitorMode: migrated.monitorMode ?? 'live',
+        audioMeta: migrated.audioMeta ?? null,
+        selected: null,
+        selectedClipId: null,
+        audio:
+          migrated.audioMeta && s.audio.name !== migrated.audioMeta.name
+            ? {
+                ...INITIAL_AUDIO_STATE,
+                volume: s.audio.volume,
+                muted: s.audio.muted,
+                missingRelinkName: migrated.audioMeta.name,
+              }
+            : s.audio,
+      }));
       return true;
     } catch {
       return false;
@@ -1391,13 +1739,22 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
   },
 
   resetStudio: () => {
+    stageAudioEngine.clear();
     const fresh = createStarterSnapshot();
     set((s) => ({
       ...buildUndoPatch(s),
       ...fresh,
+      cameraTracks: fresh.cameraTracks ?? createDefaultCameraTracks(),
+      cameraClips: [],
+      monitorMode: 'live',
+      audioMeta: null,
       selected: null,
+      selectedClipId: null,
       activeGestureLanes: new Set(),
       lastRecordTime: null,
+      mocap: { ...INITIAL_MOCAP_STATE },
+      camRecord: { ...INITIAL_CAM_RECORD_STATE },
+      audio: { ...INITIAL_AUDIO_STATE },
     }));
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.removeItem(STORAGE_KEY);

@@ -4,6 +4,8 @@ import { FT_TO_M } from '../engine/optics';
 import { buildExportScene, exportTakeToGLB } from '../export/exportGlb';
 import { generateBlenderCompanionScript } from '../export/exportBlenderPy';
 import { createStarterSnapshot, migrateSnapshot } from '../state/store';
+import { getRestPoseFrame } from '../engine/actorRig';
+import { compactPoseFrame } from '../engine/actorMotion';
 
 describe('3D Take Export (.glb + Blender .py)', () => {
   it('builds a metric-scaled (0.3048x) export scene with named/tinted actors, practical lights, and animated CinemaCamera', () => {
@@ -114,5 +116,120 @@ describe('3D Take Export (.glb + Blender .py)', () => {
     expect(py).toContain('keyframe_insert(data_path="lens"');
     expect(py).toContain('keyframe_insert(data_path="focus_distance"');
     expect(py).toContain('keyframe_insert(data_path="aperture_fstop"');
+  });
+
+  it('bakes recorded actor motion clips into exported .glb animations alongside CinemaCamera', async () => {
+    const snap = createStarterSnapshot();
+    snap.timeline.durationSec = 1;
+    snap.timeline.fps = 24;
+    snap.actors[0].motionClip = {
+      fps: 24,
+      durationSec: 1,
+      trackingMode: 'full',
+      frames: [
+        compactPoseFrame(getRestPoseFrame('standing', 0)),
+        compactPoseFrame(getRestPoseFrame('sitting', 1)),
+      ],
+    };
+
+    const bundle = buildExportScene(snap);
+    // 2 camera tracks + 1 hips position track + 13 bone quaternion tracks = 16 tracks
+    expect(bundle.clip.tracks.length).toBe(16);
+    expect(bundle.clip.tracks.some((tr) => tr.name === 'Actor_A_Joint_hips.position')).toBe(true);
+    expect(
+      bundle.clip.tracks.some((tr) => tr.name === 'Actor_A_Joint_rightHand.quaternion')
+    ).toBe(true);
+
+    const glb = await exportTakeToGLB(snap);
+    const view = new DataView(glb);
+    expect(view.getUint32(0, true)).toBe(0x46546c67);
+    const jsonChunkLen = view.getUint32(12, true);
+    const gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(glb, 20, jsonChunkLen)));
+    expect(gltf.animations?.length).toBe(1);
+    expect(gltf.animations[0].channels.length).toBe(16);
+  });
+
+  it('exports edited multi-cam V1/V2 sequence cuts into .glb and Blender .py when monitorMode is edit', () => {
+    const snap = createStarterSnapshot();
+    snap.timeline.durationSec = 2;
+    snap.timeline.fps = 24;
+    snap.monitorMode = 'edit';
+    snap.cameraClips = [
+      {
+        id: 'c1',
+        trackId: 'v1',
+        label: 'Wide 35mm',
+        color: '#38bdf8',
+        startSec: 0,
+        endSec: 2,
+        sourceOffsetSec: 0,
+        sourceDurationSec: 2,
+        fps: 24,
+        samples: [
+          {
+            t: 0,
+            pos: [0, 5, 10],
+            quat: [0, 0, 0, 1],
+            aim: [0, 4, 0],
+            focalLengthMm: 35,
+            focusDistanceFt: 10,
+            tStop: 2.8,
+            sensor: 'full_frame',
+            aspectRatio: '2.39:1',
+          },
+          {
+            t: 2,
+            pos: [0, 5, 10],
+            quat: [0, 0, 0, 1],
+            aim: [0, 4, 0],
+            focalLengthMm: 35,
+            focusDistanceFt: 10,
+            tStop: 2.8,
+            sensor: 'full_frame',
+            aspectRatio: '2.39:1',
+          },
+        ],
+      },
+      {
+        id: 'c2',
+        trackId: 'v2',
+        label: 'Brush CU 85mm',
+        color: '#a78bfa',
+        startSec: 1,
+        endSec: 2,
+        sourceOffsetSec: 0,
+        sourceDurationSec: 1,
+        fps: 24,
+        samples: [
+          {
+            t: 0,
+            pos: [2, 4, 4],
+            quat: [0, 0, 0, 1],
+            aim: [0, 4, 0],
+            focalLengthMm: 85,
+            focusDistanceFt: 4.5,
+            tStop: 1.8,
+            sensor: 'full_frame',
+            aspectRatio: '2.39:1',
+          },
+          {
+            t: 1,
+            pos: [2, 4, 4],
+            quat: [0, 0, 0, 1],
+            aim: [0, 4, 0],
+            focalLengthMm: 85,
+            focusDistanceFt: 4.5,
+            tStop: 1.8,
+            sensor: 'full_frame',
+            aspectRatio: '2.39:1',
+          },
+        ],
+      },
+    ];
+
+    const py = generateBlenderCompanionScript(snap, 'Cut.glb');
+    // Frame 0 uses V1 (35mm), Frame 30 (1.25s) cuts to V2 (85mm)
+    expect(py).toContain('(0, 35.000,');
+    expect(py).toContain('(30, 85.000,');
   });
 });

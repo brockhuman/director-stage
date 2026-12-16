@@ -1,6 +1,7 @@
 import React from 'react';
 import { Box, Crosshair, Eye, Grid3x3, Target, Video } from 'lucide-react';
 import { useDirectorStore } from '../state/store';
+import { evaluateSequenceAtTime } from '../engine/cameraClips';
 import { StagePopover } from './StagePopover';
 
 interface MonitorBezelBarProps {
@@ -10,9 +11,22 @@ interface MonitorBezelBarProps {
 export const MonitorBezelBar: React.FC<MonitorBezelBarProps> = ({ splitRatio }) => {
   const optics = useDirectorStore((s) => s.optics);
   const fps = useDirectorStore((s) => s.timeline.fps);
+  const currentTime = useDirectorStore((s) => s.timeline.currentTime);
+  const monitorMode = useDirectorStore((s) => s.monitorMode);
+  const camRecordPhase = useDirectorStore((s) => s.camRecord.phase);
+  const cameraTracks = useDirectorStore((s) => s.cameraTracks);
+  const cameraClips = useDirectorStore((s) => s.cameraClips);
   const clickToFocusMode = useDirectorStore((s) => s.clickToFocusMode);
   const setClickToFocusMode = useDirectorStore((s) => s.setClickToFocusMode);
   const updateOptics = useDirectorStore((s) => s.updateOptics);
+
+  const seqHit =
+    monitorMode === 'edit' && camRecordPhase === 'idle'
+      ? evaluateSequenceAtTime(cameraTracks, cameraClips, currentTime)
+      : null;
+  const activeLensMm = seqHit ? seqHit.sample.focalLengthMm : optics.focalLengthMm;
+  const activeTStop = seqHit ? seqHit.sample.tStop : optics.tStop;
+  const activeFocusFt = seqHit ? seqHit.sample.focusDistanceFt : optics.focusDistanceFt;
 
   return (
     <div className="monitor-bezel-bar">
@@ -32,9 +46,12 @@ export const MonitorBezelBar: React.FC<MonitorBezelBarProps> = ({ splitRatio }) 
         <div className="bezel-title-group">
           <Video size={13} className="bezel-icon" />
           <span className="bezel-label">CAM A</span>
+          <span className={`bezel-mode-pill ${monitorMode === 'edit' ? 'seq' : 'live'}`}>
+            {seqHit ? `SEQ · ${seqHit.track.name}` : monitorMode === 'edit' ? 'SEQ' : 'LIVE'}
+          </span>
           <span className="bezel-meta">
-            {Math.round(optics.focalLengthMm)} mm &nbsp; T{optics.tStop.toFixed(1)} &nbsp;{' '}
-            {optics.focusDistanceFt.toFixed(1)} ft &nbsp; {fps} fps
+            {Math.round(activeLensMm)} mm &nbsp; T{activeTStop.toFixed(1)} &nbsp;{' '}
+            {activeFocusFt.toFixed(1)} ft &nbsp; {fps} fps
           </span>
         </div>
 

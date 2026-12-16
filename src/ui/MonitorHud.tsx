@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useDirectorStore } from '../state/store';
 import { ASPECT_RATIOS } from '../engine/optics';
+import { evaluateSequenceAtTime } from '../engine/cameraClips';
 
 interface MonitorHudProps {
   splitRatio: number;
@@ -15,6 +16,17 @@ export const MonitorHud: React.FC<MonitorHudProps> = ({ splitRatio }) => {
   const [boxSize, setBoxSize] = useState({ w: 600, h: 400 });
 
   const optics = useDirectorStore((s) => s.optics);
+  const currentTime = useDirectorStore((s) => s.timeline.currentTime);
+  const monitorMode = useDirectorStore((s) => s.monitorMode);
+  const camRecordPhase = useDirectorStore((s) => s.camRecord.phase);
+  const cameraTracks = useDirectorStore((s) => s.cameraTracks);
+  const cameraClips = useDirectorStore((s) => s.cameraClips);
+
+  const seqHit =
+    monitorMode === 'edit' && camRecordPhase === 'idle'
+      ? evaluateSequenceAtTime(cameraTracks, cameraClips, currentTime)
+      : null;
+  const activeAspectRatio = seqHit ? seqHit.sample.aspectRatio : optics.aspectRatio;
 
   useEffect(() => {
     const el = overlayRef.current;
@@ -31,7 +43,7 @@ export const MonitorHud: React.FC<MonitorHudProps> = ({ splitRatio }) => {
     return () => ro.disconnect();
   }, []);
 
-  const targetAspect = ASPECT_RATIOS[optics.aspectRatio];
+  const targetAspect = ASPECT_RATIOS[activeAspectRatio];
   const paneAspect = boxSize.w / Math.max(1, boxSize.h);
   let frameX = 0;
   let frameY = 0;

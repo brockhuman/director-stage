@@ -18,6 +18,51 @@ export const ROOM_SPEC: RoomSpec = {
 
 export type ActorPose = 'standing' | 'sitting';
 
+export type ActorBoneId =
+  | 'hips'
+  | 'spine'
+  | 'head'
+  | 'leftUpperArm'
+  | 'leftLowerArm'
+  | 'leftHand'
+  | 'rightUpperArm'
+  | 'rightLowerArm'
+  | 'rightHand'
+  | 'leftUpperLeg'
+  | 'leftLowerLeg'
+  | 'rightUpperLeg'
+  | 'rightLowerLeg';
+
+export type ActorHandProp = 'none' | 'paintbrush_right' | 'paintbrush_left';
+
+export type QuatTuple = [number, number, number, number];
+
+export interface ActorPoseFrame {
+  t: number;
+  hipsYOffset: number;
+  hipsXOffset?: number;
+  hipsZOffset?: number;
+  bones: Record<ActorBoneId, QuatTuple>;
+}
+
+export interface ActorMotionClip {
+  fps: number;
+  durationSec: number;
+  trackingMode: 'full' | 'upper';
+  frames: ActorPoseFrame[];
+}
+
+export type MocapPhase = 'idle' | 'loading' | 'ready' | 'countdown' | 'recording' | 'error';
+
+export interface MocapSessionState {
+  activeActorId: string | null;
+  phase: MocapPhase;
+  countdownRemaining: number;
+  trackingMode: 'none' | 'upper' | 'full';
+  recordedFramesCount: number;
+  error: string | null;
+}
+
 export interface ActorItem {
   id: string;
   label: string;
@@ -25,12 +70,15 @@ export interface ActorItem {
   position: Vec3;
   rotationY: number;
   pose: ActorPose;
+  handProp?: ActorHandProp;
+  motionClip?: ActorMotionClip | null;
 }
 
 export type PropKind =
   | 'table'
   | 'chair'
   | 'sofa'
+  | 'easel'
   | 'potted_plant'
   | 'floor_lamp'
   | 'bookshelf'
@@ -179,6 +227,60 @@ export type SelectedEntity =
   | { kind: 'dollyPin'; index: number }
   | null;
 
+export interface CameraTakeSample {
+  t: number;
+  pos: [number, number, number];
+  quat: [number, number, number, number];
+  aim: [number, number, number];
+  focalLengthMm: number;
+  focusDistanceFt: number;
+  tStop: number;
+  sensor: SensorFormat;
+  aspectRatio: AspectRatioPreset;
+}
+
+export interface CameraTrack {
+  id: string;
+  name: string;
+  muted: boolean;
+}
+
+export interface CameraClip {
+  id: string;
+  trackId: string;
+  label: string;
+  color: string;
+  startSec: number;
+  endSec: number;
+  sourceOffsetSec: number;
+  sourceDurationSec: number;
+  fps: number;
+  samples: CameraTakeSample[];
+}
+
+export type MonitorMode = 'live' | 'edit';
+
+export interface CameraRecordState {
+  phase: 'idle' | 'countdown' | 'recording';
+  countdownRemaining: number;
+  targetTrackId: string | null;
+  recordedFramesCount: number;
+}
+
+export interface AudioTrackMeta {
+  name: string;
+  durationSec: number;
+}
+
+export interface AudioSessionState {
+  name: string | null;
+  durationSec: number;
+  peaks: number[];
+  volume: number;
+  muted: boolean;
+  missingRelinkName: string | null;
+}
+
 export interface DirectorSceneSnapshot {
   takeName: string;
   actors: ActorItem[];
@@ -188,6 +290,10 @@ export interface DirectorSceneSnapshot {
   optics: CameraOpticsState;
   rig: RigState;
   timeline: TimelineState;
+  cameraTracks?: CameraTrack[];
+  cameraClips?: CameraClip[];
+  monitorMode?: MonitorMode;
+  audioMeta?: AudioTrackMeta | null;
 }
 
 export interface DirectorProjectFile extends DirectorSceneSnapshot {

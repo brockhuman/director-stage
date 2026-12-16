@@ -22,6 +22,7 @@ const SET_DRESSING_KINDS: PropKind[] = [
   'table',
   'chair',
   'sofa',
+  'easel',
   'potted_plant',
   'bookshelf',
   'wall_flat',
