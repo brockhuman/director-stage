@@ -21,6 +21,7 @@ export type ActorPose = 'standing' | 'sitting';
 export interface ActorItem {
   id: string;
   label: string;
+  color: string;
   position: Vec3;
   rotationY: number;
   pose: ActorPose;
@@ -48,6 +49,20 @@ export interface PropItem {
   scale: number;
 }
 
+export type LightKind = 'floor_lamp' | 'key_light' | 'practical_bulb';
+export type LightTemp = 'warm' | 'neutral' | 'cool';
+
+export interface LightItem {
+  id: string;
+  kind: LightKind;
+  label: string;
+  position: Vec3;
+  intensity: number;
+  temp: LightTemp;
+  enabled: boolean;
+}
+
+/** Legacy v1 single-key-light shape kept for backwards-compatible JSON migration */
 export interface KeyLightState {
   position: Vec3;
   target: Vec3;
@@ -158,7 +173,7 @@ export interface TimelineState {
 export type SelectedEntity =
   | { kind: 'camera' }
   | { kind: 'aim' }
-  | { kind: 'keyLight' }
+  | { kind: 'light'; id: string }
   | { kind: 'actor'; id: string }
   | { kind: 'prop'; id: string }
   | { kind: 'dollyPin'; index: number }
@@ -168,7 +183,8 @@ export interface DirectorSceneSnapshot {
   takeName: string;
   actors: ActorItem[];
   props: PropItem[];
-  keyLight: KeyLightState;
+  lights: LightItem[];
+  houseLightIntensity: number;
   optics: CameraOpticsState;
   rig: RigState;
   timeline: TimelineState;

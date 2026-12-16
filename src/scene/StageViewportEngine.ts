@@ -5,13 +5,15 @@ import {
   ASPECT_RATIOS,
   SENSOR_GATES,
   focalLengthToVerticalFovDeg,
+  getActorCenterY,
 } from '../engine/optics';
 import { buildDollyCurve, evaluateCameraRig } from '../engine/rigs';
 import {
+  LIGHT_TEMP_HEX,
   buildActorGroup,
   buildCinemaCameraGizmoGroup,
   buildFloorGridGroup,
-  buildKeyLightGizmoGroup,
+  buildLightFixtureGroup,
   buildPropGroup,
   buildRoomGroup,
   setLayerRecursive,
@@ -24,10 +26,17 @@ import { safeFileStem } from '../export/exportGlb';
 type DragTarget =
   | { kind: 'camera'; lanes: AutomationLaneId[] }
   | { kind: 'aim'; lanes: AutomationLaneId[] }
-  | { kind: 'keyLight' }
+  | { kind: 'light'; id: string }
   | { kind: 'actor'; id: string }
   | { kind: 'prop'; id: string }
   | { kind: 'dollyPin'; index: number };
+
+interface LightSceneEntry {
+  sig: string;
+  fixture: THREE.Group;
+  light: THREE.PointLight | THREE.SpotLight;
+  spotTarget?: THREE.Object3D;
+}
 
 const WALL_NORMALS = {
   north: { center: new THREE.Vector3(0, 7, -15), normal: new THREE.Vector3(0, 0, 1) },
@@ -45,9 +54,9 @@ export class StageViewportEngine {
   private cinemaCam: THREE.PerspectiveCamera;
 
   private roomBundle: RoomGroupBundle;
-  private keyLight: THREE.SpotLight;
-  private keyLightTarget: THREE.Object3D;
-  private keyLightGizmo: THREE.Group;
+  private hemiLight: THREE.HemisphereLight;
+  private fillDirLight: THREE.DirectionalLight;
+  private lightEntries = new Map<string, LightSceneEntry>();
   private cameraGizmo: CameraRigGizmoBundle;
   private aimReticle: THREE.Group;
   private selectionRing: THREE.Mesh;
@@ -105,25 +114,13 @@ export class StageViewportEngine {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x16181c);
 
-    // Balanced studio clay lighting (Layer 0)
-    const hemi = new THREE.HemisphereLight(0xf7f2ea, 0x6f675e, 1.15);
-    this.scene.add(hemi);
+    // Balanced studio clay lighting (Layer 0) — controlled by House Lights Dimmer
+    this.hemiLight = new THREE.HemisphereLight(0xf7f2ea, 0x6f675e, 1.0);
+    this.scene.add(this.hemiLight);
 
-    const fillDir = new THREE.DirectionalLight(0xeef2f7, 0.45);
-    fillDir.position.set(-10, 11, -8);
-    this.scene.add(fillDir);
-
-    // Draggable Key Light
-    this.keyLight = new THREE.SpotLight(0xfff4e0, 2.4, 55, Math.PI * 0.42, 0.55, 0.5);
-    this.keyLight.castShadow = true;
-    this.keyLight.shadow.mapSize.set(2048, 2048);
-    this.keyLight.shadow.bias = -0.0004;
-    this.keyLight.shadow.camera.near = 1;
-    this.keyLight.shadow.camera.far = 48;
-    this.keyLightTarget = new THREE.Object3D();
-    this.scene.add(this.keyLight);
-    this.scene.add(this.keyLightTarget);
-    this.keyLight.target = this.keyLightTarget;
+    this.fillDirLight = new THREE.DirectionalLight(0xeef2f7, 0.38);
+    this.fillDirLight.position.set(-10, 11, -8);
+    this.scene.add(this.fillDirLight);
 
     // 30x30x14 Room
     this.roomBundle = buildRoomGroup();
@@ -131,8 +128,6 @@ export class StageViewportEngine {
 
     // Layer 1 Diorama helpers
     this.scene.add(buildFloorGridGroup());
-    this.keyLightGizmo = buildKeyLightGizmoGroup();
-    this.scene.add(this.keyLightGizmo);
 
     this.cameraGizmo = buildCinemaCameraGizmoGroup();
     this.scene.add(this.cameraGizmo.group);
@@ -299,7 +294,7 @@ export class StageViewportEngine {
     const activeActorIds = new Set<string>();
     state.actors.forEach((actor, idx) => {
       activeActorIds.add(actor.id);
-      const sig = `${actor.pose}:${actor.label}:${idx}`;
+      const sig = `${actor.pose}:${actor.label}:${actor.color}:${idx}`;
       const existing = this.actorMeshes.get(actor.id);
       if (!existing || existing.sig !== sig) {
         if (existing) this.scene.remove(existing.group);
@@ -315,6 +310,113 @@ export class StageViewportEngine {
       if (!activeActorIds.has(id)) {
         this.scene.remove(entry.group);
         this.actorMeshes.delete(id);
+      }
+    }
+
+    // Sync House Lights / Ambient Dimmer
+    this.hemiLight.intensity = state.houseLightIntensity * 1.15;
+    this.fillDirLight.intensity = state.houseLightIntensity * 0.45;
+
+    // Determine auto-aim point for Key Lights (locked subject or room center)
+    const lockedActor = state.rig.lockedActorId
+      ? state.actors.find((a) => a.id === state.rig.lockedActorId)
+      : null;
+    const keyAimX = lockedActor ? lockedActor.position.x : 0;
+    const keyAimY = lockedActor ? getActorCenterY(lockedActor) : 3.2;
+    const keyAimZ = lockedActor ? lockedActor.position.z : -1.8;
+
+    // Sync Multi-Light Kit (cap shadow casting to first 3 enabled key lights for 60fps safety)
+    const activeLightIds = new Set<string>();
+    let shadowKeysUsed = 0;
+    state.lights.forEach((lightItem) => {
+      activeLightIds.add(lightItem.id);
+      const sig = `${lightItem.kind}:${lightItem.temp}:${lightItem.enabled}:${lightItem.position.y.toFixed(2)}:${lightItem.intensity.toFixed(2)}`;
+      let entry = this.lightEntries.get(lightItem.id);
+
+      if (!entry || entry.sig !== sig) {
+        if (entry) {
+          this.scene.remove(entry.fixture);
+          this.scene.remove(entry.light);
+          if (entry.spotTarget) this.scene.remove(entry.spotTarget);
+        }
+
+        const fixture = buildLightFixtureGroup(lightItem, false);
+        const colorHex = LIGHT_TEMP_HEX[lightItem.temp];
+        let lightObj: THREE.PointLight | THREE.SpotLight;
+        let spotTarget: THREE.Object3D | undefined;
+
+        if (lightItem.kind === 'key_light') {
+          const spot = new THREE.SpotLight(
+            colorHex,
+            lightItem.enabled ? lightItem.intensity * 18 : 0,
+            55,
+            Math.PI * 0.42,
+            0.55,
+            0.5
+          );
+          spot.shadow.mapSize.set(1024, 1024);
+          spot.shadow.bias = -0.0005;
+          spot.shadow.camera.near = 1;
+          spot.shadow.camera.far = 48;
+          spotTarget = new THREE.Object3D();
+          spot.target = spotTarget;
+          this.scene.add(spotTarget);
+          lightObj = spot;
+        } else if (lightItem.kind === 'floor_lamp') {
+          lightObj = new THREE.PointLight(
+            colorHex,
+            lightItem.enabled ? lightItem.intensity * 14 : 0,
+            28,
+            1.5
+          );
+        } else {
+          lightObj = new THREE.PointLight(
+            colorHex,
+            lightItem.enabled ? lightItem.intensity * 10 : 0,
+            22,
+            1.6
+          );
+        }
+
+        this.scene.add(fixture);
+        this.scene.add(lightObj);
+        entry = { sig, fixture, light: lightObj, spotTarget };
+        this.lightEntries.set(lightItem.id, entry);
+      }
+
+      // Position fixture & light source every frame
+      entry.fixture.position.set(lightItem.position.x, 0, lightItem.position.z);
+      if (lightItem.kind === 'key_light' && entry.light instanceof THREE.SpotLight && entry.spotTarget) {
+        const allowShadow = lightItem.enabled && shadowKeysUsed < 3;
+        if (allowShadow) shadowKeysUsed += 1;
+        entry.light.castShadow = allowShadow;
+        entry.light.position.set(lightItem.position.x, Math.max(1.5, lightItem.position.y), lightItem.position.z);
+        entry.spotTarget.position.set(keyAimX, keyAimY, keyAimZ);
+        const head = entry.fixture.getObjectByName('KeyLight_Head');
+        if (head) {
+          head.lookAt(keyAimX, keyAimY, keyAimZ);
+        }
+      } else if (lightItem.kind === 'floor_lamp') {
+        entry.light.position.set(
+          lightItem.position.x,
+          Math.max(2.6, lightItem.position.y) - 0.15,
+          lightItem.position.z
+        );
+      } else {
+        entry.light.position.set(
+          lightItem.position.x,
+          Math.max(0.35, lightItem.position.y),
+          lightItem.position.z
+        );
+      }
+    });
+
+    for (const [id, entry] of this.lightEntries) {
+      if (!activeLightIds.has(id)) {
+        this.scene.remove(entry.fixture);
+        this.scene.remove(entry.light);
+        if (entry.spotTarget) this.scene.remove(entry.spotTarget);
+        this.lightEntries.delete(id);
       }
     }
 
@@ -340,26 +442,6 @@ export class StageViewportEngine {
         this.scene.remove(entry.group);
         this.propMeshes.delete(id);
       }
-    }
-
-    // Sync Key Light
-    const kl = state.keyLight;
-    this.keyLight.visible = kl.enabled;
-    this.keyLight.intensity = kl.enabled ? kl.intensity * 18 : 0;
-    this.keyLight.castShadow = kl.castShadow;
-    this.keyLight.position.set(kl.position.x, kl.position.y, kl.position.z);
-    this.keyLightTarget.position.set(kl.target.x, kl.target.y, kl.target.z);
-
-    this.keyLightGizmo.position.set(kl.position.x, 0, kl.position.z);
-    const pole = this.keyLightGizmo.getObjectByName('KeyLight_Pole');
-    const head = this.keyLightGizmo.getObjectByName('KeyLight_Head');
-    if (pole) {
-      pole.scale.set(1, Math.max(0.5, kl.position.y), 1);
-      pole.position.y = kl.position.y / 2;
-    }
-    if (head) {
-      head.position.set(0, kl.position.y, 0);
-      head.lookAt(kl.target.x, kl.target.y, kl.target.z);
     }
 
     // Sync Dolly Track visual
@@ -471,8 +553,10 @@ export class StageViewportEngine {
     let targetPos: { x: number; z: number } | null = null;
     if (selected.kind === 'camera') targetPos = { x: camPos.x, z: camPos.z };
     else if (selected.kind === 'aim') targetPos = { x: state.rig.aimTarget.x, z: state.rig.aimTarget.z };
-    else if (selected.kind === 'keyLight') targetPos = { x: state.keyLight.position.x, z: state.keyLight.position.z };
-    else if (selected.kind === 'actor') {
+    else if (selected.kind === 'light') {
+      const l = state.lights.find((x) => x.id === selected.id);
+      if (l) targetPos = { x: l.position.x, z: l.position.z };
+    } else if (selected.kind === 'actor') {
       const a = state.actors.find((x) => x.id === selected.id);
       if (a) targetPos = { x: a.position.x, z: a.position.z };
     } else if (selected.kind === 'prop') {
@@ -708,7 +792,7 @@ export class StageViewportEngine {
       this.cameraGizmo.pickTarget,
       this.aimReticle,
       ...this.dollyPins,
-      this.keyLightGizmo,
+      ...Array.from(this.lightEntries.values()).map((x) => x.fixture),
       ...Array.from(this.actorMeshes.values()).map((x) => x.group),
       ...Array.from(this.propMeshes.values()).map((x) => x.group),
     ];
@@ -741,15 +825,18 @@ export class StageViewportEngine {
       store.beginGesture(lanes);
       this.activeDrag = { kind: 'aim', lanes };
       this.setupDragPlane(this.aimReticle.position, hits[0].point);
-    } else if (kind === 'keyLight') {
-      store.setSelected({ kind: 'keyLight' });
-      this.activeDrag = { kind: 'keyLight' };
-      const klPos = new THREE.Vector3(
-        store.keyLight.position.x,
-        this.dragVertical ? store.keyLight.position.y : 0,
-        store.keyLight.position.z
+    } else if (kind === 'light') {
+      const id = root.userData.entityId as string;
+      const lightItem = store.lights.find((l) => l.id === id);
+      if (!lightItem) return;
+      store.setSelected({ kind: 'light', id });
+      this.activeDrag = { kind: 'light', id };
+      const lightPos = new THREE.Vector3(
+        lightItem.position.x,
+        this.dragVertical ? lightItem.position.y : 0,
+        lightItem.position.z
       );
-      this.setupDragPlane(klPos, hits[0].point);
+      this.setupDragPlane(lightPos, hits[0].point);
     } else if (kind === 'dollyPin') {
       const idx = root.userData.dollyIndex as number;
       store.setSelected({ kind: 'dollyPin', index: idx });
@@ -885,12 +972,15 @@ export class StageViewportEngine {
         });
         break;
       }
-      case 'keyLight': {
-        store.updateKeyLight({
+      case 'light': {
+        const lightId = this.activeDrag.id;
+        const current = store.lights.find((l) => l.id === lightId);
+        if (!current) break;
+        store.updateLight(current.id, {
           position: {
-            x: this.dragVertical ? store.keyLight.position.x : hit.x,
-            y: this.dragVertical ? hit.y : store.keyLight.position.y,
-            z: this.dragVertical ? store.keyLight.position.z : hit.z,
+            x: this.dragVertical ? current.position.x : hit.x,
+            y: this.dragVertical ? hit.y : current.position.y,
+            z: this.dragVertical ? current.position.z : hit.z,
           },
         });
         break;

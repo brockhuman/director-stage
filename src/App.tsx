@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { StageViewportEngine } from './scene/StageViewportEngine';
 import { TopBar } from './ui/TopBar';
-import { StagePalette } from './ui/StagePalette';
+import { StageMenus } from './ui/StageMenus';
 import { MonitorHud } from './ui/MonitorHud';
 import { AutomationDeck } from './ui/AutomationDeck';
 
@@ -49,7 +49,7 @@ export const App: React.FC = () => {
           Drag: Move • Shift+Drag: Height • Right-Drag: Orbit • Scroll: Zoom • Q/E: Rotate • R: Sit/Stand
         </div>
 
-        <StagePalette />
+        <StageMenus />
         <MonitorHud splitRatio={splitRatio} />
       </main>
 

@@ -3,11 +3,22 @@ import { describe, expect, it } from 'vitest';
 import { FT_TO_M } from '../engine/optics';
 import { buildExportScene, exportTakeToGLB } from '../export/exportGlb';
 import { generateBlenderCompanionScript } from '../export/exportBlenderPy';
-import { createStarterSnapshot } from '../state/store';
+import { createStarterSnapshot, migrateSnapshot } from '../state/store';
 
 describe('3D Take Export (.glb + Blender .py)', () => {
-  it('builds a metric-scaled (0.3048x) export scene with separate room, actors, props, and animated CinemaCamera', () => {
+  it('builds a metric-scaled (0.3048x) export scene with named/tinted actors, practical lights, and animated CinemaCamera', () => {
     const snap = createStarterSnapshot();
+    snap.actors[0].label = 'Maya';
+    snap.actors[0].color = '#b56d7c';
+    snap.lights.push({
+      id: 'light_bulb_1',
+      kind: 'practical_bulb',
+      label: 'Table Bulb',
+      position: { x: 0, y: 2.8, z: -1.8 },
+      intensity: 1.4,
+      temp: 'cool',
+      enabled: true,
+    });
     snap.timeline.durationSec = 2;
     snap.timeline.fps = 24;
     const bundle = buildExportScene(snap);
@@ -22,10 +33,13 @@ describe('3D Take Export (.glb + Blender .py)', () => {
     expect(bundle.scene.getObjectByName('Room_Wall_East')).toBeDefined();
     expect(bundle.scene.getObjectByName('Room_Wall_West')).toBeDefined();
     expect(bundle.scene.getObjectByName('Room_Ceiling')).toBeDefined();
-    expect(bundle.scene.getObjectByName('Actor_A')).toBeDefined();
+    expect(bundle.scene.getObjectByName('Actor_Maya')).toBeDefined();
     expect(bundle.scene.getObjectByName('Actor_B')).toBeDefined();
     expect(bundle.scene.getObjectByName('Prop_Potted_Plant_1')).toBeDefined();
-    expect(bundle.scene.getObjectByName('KeyLight_01')).toBeDefined();
+    expect(bundle.scene.getObjectByName('Light_Floor_Lamp_1')).toBeDefined();
+    expect(bundle.scene.getObjectByName('Light_Table_Bulb')).toBeDefined();
+    expect(bundle.scene.getObjectByName('LightSource_Key_Light_1')).toBeDefined();
+    expect(bundle.scene.getObjectByName('LightSource_Floor_Lamp_1')).toBeDefined();
 
     const cam = bundle.scene.getObjectByName('CinemaCamera');
     expect(cam).toBeDefined();
@@ -35,6 +49,26 @@ describe('3D Take Export (.glb + Blender .py)', () => {
     expect(bundle.clip.name).toBe('Take_Camera_Move');
     expect(bundle.clip.tracks).toHaveLength(2);
     expect(bundle.sampleCount).toBe(49);
+  });
+
+  it('migrates legacy v1 keyLight + dummy floor_lamp snapshots cleanly', () => {
+    const starter = createStarterSnapshot();
+    const migrated = migrateSnapshot({
+      takeName: 'Legacy_Take',
+      actors: [{ id: 'a1', label: 'A', color: '', position: { x: 0, y: 0, z: 0 }, rotationY: 0, pose: 'standing' }],
+      props: [
+        { id: 'p1', kind: 'floor_lamp', label: 'Old Lamp', seed: 1, position: { x: 4, y: 0, z: 4 }, rotationY: 0, scale: 1 },
+      ],
+      keyLight: { position: { x: 6, y: 9, z: 6 }, target: { x: 0, y: 3, z: 0 }, intensity: 2.5, enabled: true, castShadow: true },
+      optics: starter.optics,
+      rig: starter.rig,
+      timeline: starter.timeline,
+    });
+    expect(migrated).not.toBeNull();
+    expect(migrated!.actors[0].color).toMatch(/^#/);
+    expect(migrated!.props).toHaveLength(0);
+    expect(migrated!.lights.some((l) => l.kind === 'key_light')).toBe(true);
+    expect(migrated!.lights.some((l) => l.kind === 'floor_lamp')).toBe(true);
   });
 
   it('serializes a valid binary glTF 2.0 (.glb) with camera animation and directorStage extras', async () => {

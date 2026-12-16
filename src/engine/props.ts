@@ -1,8 +1,16 @@
 import * as THREE from 'three';
-import type { ActorItem, PropItem, PropKind, SensorFormat } from '../types/scene';
+import type {
+  ActorItem,
+  AspectRatioPreset,
+  LightItem,
+  LightKind,
+  LightTemp,
+  PropItem,
+  PropKind,
+  SensorFormat,
+} from '../types/scene';
 import { ROOM_SPEC } from '../types/scene';
 import { ASPECT_RATIOS, focalLengthToVerticalFovDeg } from './optics';
-import type { AspectRatioPreset } from '../types/scene';
 
 export function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -34,7 +42,28 @@ export function createClayMaterial(
   });
 }
 
-const ACTOR_COLLAR_PALETTE = [0xa86a52, 0x5d7385, 0x6f8266, 0x9b7e54, 0x7e6485];
+export const CHARACTER_SWATCHES = [
+  '#a86a52',
+  '#5d7385',
+  '#6f8266',
+  '#9b7e54',
+  '#7e6485',
+  '#b56d7c',
+  '#c29855',
+  '#5a8b87',
+] as const;
+
+export const LIGHT_TEMP_HEX: Record<LightTemp, number> = {
+  warm: 0xffd29d,
+  neutral: 0xfff5e8,
+  cool: 0xd4e8ff,
+};
+
+export const LIGHT_KIND_LABELS: Record<LightKind, string> = {
+  floor_lamp: 'Floor Lamp',
+  key_light: 'Key Light',
+  practical_bulb: 'Practical Bulb',
+};
 
 export interface RoomGroupBundle {
   group: THREE.Group;
@@ -148,13 +177,17 @@ export function buildFloorGridGroup(): THREE.Group {
  */
 export function buildActorGroup(actor: ActorItem, index = 0): THREE.Group {
   const group = new THREE.Group();
-  group.name = `Actor_${actor.label.replace(/\s+/g, '_')}`;
+  const safeLabel = actor.label.trim().replace(/[^a-zA-Z0-9_-]+/g, '_') || `Actor_${index + 1}`;
+  group.name = safeLabel.startsWith('Actor_') ? safeLabel : `Actor_${safeLabel}`;
   group.userData = { entityKind: 'actor', entityId: actor.id };
 
-  const bodyMat = createClayMaterial(0xe5ddd1, 0.88);
+  const swatchHex = actor.color || CHARACTER_SWATCHES[index % CHARACTER_SWATCHES.length];
+  const accentColor = new THREE.Color(swatchHex);
+  const tintedBodyColor = new THREE.Color(0xe5ddd1).lerp(accentColor, 0.22);
+
+  const bodyMat = createClayMaterial(tintedBodyColor.getHex(), 0.88);
   const darkClayMat = createClayMaterial(0xcbc2b5, 0.9);
-  const collarColor = ACTOR_COLLAR_PALETTE[index % ACTOR_COLLAR_PALETTE.length];
-  const collarMat = createClayMaterial(collarColor, 0.82);
+  const collarMat = createClayMaterial(accentColor.getHex(), 0.82);
 
   const addPart = (geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number, rx = 0) => {
     const m = new THREE.Mesh(geo, mat);
@@ -445,34 +478,118 @@ export function buildPropGroup(prop: PropItem): THREE.Group {
 }
 
 /**
- * Diorama-only (Layer 1) C-Stand + Fresnel Key Light fixture mesh.
+ * Builds the 3D fixture mesh for any LightItem:
+ * - floor_lamp: Layer 0 physical practical lamp with glowing emissive shade (visible in both viewports & .glb)
+ * - key_light: Layer 1 diorama-only C-stand + Fresnel spot head (off-camera studio light)
+ * - practical_bulb: Layer 0 glowing matte-glass orb + Layer 1 floor drop-line
  */
-export function buildKeyLightGizmoGroup(): THREE.Group {
+export function buildLightFixtureGroup(light: LightItem, forExport = false): THREE.Group {
   const group = new THREE.Group();
-  group.name = 'KeyLight_Stand_Gizmo';
-  group.userData = { entityKind: 'keyLight' };
+  const safeName = light.label.trim().replace(/[^a-zA-Z0-9_-]+/g, '_') || light.kind;
+  group.name = `Light_${safeName}`;
+  group.userData = { entityKind: 'light', entityId: light.id };
 
+  const tempHex = LIGHT_TEMP_HEX[light.temp];
+
+  if (light.kind === 'floor_lamp') {
+    const shadeY = Math.max(2.6, light.position.y);
+    const poleH = Math.max(1.6, shadeY - 0.55);
+    const standMat = createClayMaterial(0xa89f93, 0.88);
+    const shadeMat = new THREE.MeshStandardMaterial({
+      color: 0xf1e9dd,
+      roughness: 0.85,
+      metalness: 0,
+      emissive: new THREE.Color(tempHex),
+      emissiveIntensity: light.enabled ? Math.min(1.8, 0.35 + light.intensity * 0.48) : 0,
+    });
+
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.68, 0.14, 16), standMat);
+    base.position.y = 0.07;
+    base.castShadow = true;
+    base.receiveShadow = true;
+    group.add(base);
+
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, poleH, 10), standMat);
+    pole.position.y = 0.14 + poleH / 2;
+    pole.castShadow = true;
+    pole.receiveShadow = true;
+    group.add(pole);
+
+    const shade = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.88, 1.05, 16), shadeMat);
+    shade.position.y = shadeY;
+    shade.castShadow = false;
+    shade.receiveShadow = false;
+    group.add(shade);
+
+    group.position.set(light.position.x, 0, light.position.z);
+    return group;
+  }
+
+  if (light.kind === 'practical_bulb') {
+    const bulbY = Math.max(0.35, light.position.y);
+    const socketMat = createClayMaterial(0x4a4d54, 0.75);
+    const orbMat = new THREE.MeshStandardMaterial({
+      color: 0xf8f4ec,
+      roughness: 0.4,
+      metalness: 0,
+      emissive: new THREE.Color(tempHex),
+      emissiveIntensity: light.enabled ? Math.min(2.4, 0.55 + light.intensity * 0.65) : 0,
+    });
+
+    const socket = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.16, 0.14, 12), socketMat);
+    socket.position.y = bulbY - 0.24;
+    group.add(socket);
+
+    const orb = new THREE.Mesh(new THREE.SphereGeometry(0.24, 16, 12), orbMat);
+    orb.position.y = bulbY;
+    group.add(orb);
+
+    if (!forExport) {
+      const dropGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, bulbY - 0.3, 0),
+        new THREE.Vector3(0, 0.02, 0),
+      ]);
+      const drop = new THREE.Line(
+        dropGeo,
+        new THREE.LineBasicMaterial({ color: tempHex, transparent: true, opacity: 0.42 })
+      );
+      drop.raycast = () => {};
+      drop.layers.set(1);
+      group.add(drop);
+    }
+
+    group.position.set(light.position.x, 0, light.position.z);
+    return group;
+  }
+
+  // key_light: Layer 1 diorama-only C-stand + compact Fresnel head
+  const headY = Math.max(1.5, light.position.y);
   const standMat = new THREE.MeshStandardMaterial({ color: 0x3a3d42, roughness: 0.7 });
-  const lampMat = new THREE.MeshBasicMaterial({ color: 0xffe4a3 });
+  const lampMat = new THREE.MeshBasicMaterial({
+    color: light.enabled ? tempHex : 0x4b4e54,
+  });
 
-  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 0.95, 0.12, 12), standMat);
+  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.85, 0.12, 12), standMat);
   base.position.y = 0.06;
   group.add(base);
 
-  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 1.0, 8), standMat);
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.075, headY, 8), standMat);
   pole.name = 'KeyLight_Pole';
+  pole.position.y = headY / 2;
   group.add(pole);
 
   const head = new THREE.Group();
   head.name = 'KeyLight_Head';
-  const body = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.7, 0.95), standMat);
+  head.position.y = headY;
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.62, 0.88), standMat);
   head.add(body);
-  const lens = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.08, 12), lampMat);
+  const lens = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 0.08, 12), lampMat);
   lens.rotation.x = Math.PI / 2;
-  lens.position.z = 0.48;
+  lens.position.z = 0.45;
   head.add(lens);
   group.add(head);
 
+  group.position.set(light.position.x, 0, light.position.z);
   setLayerRecursive(group, 1);
   return group;
 }

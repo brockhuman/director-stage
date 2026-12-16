@@ -5,6 +5,7 @@ import {
   Eraser,
   Pause,
   Play,
+  Plus,
   Repeat,
   SkipBack,
   Sparkles,
@@ -49,6 +50,8 @@ export const AutomationDeck: React.FC = () => {
   const setGlobalAutoMode = useDirectorStore((s) => s.setGlobalAutoMode);
   const setGroupAutoMode = useDirectorStore((s) => s.setGroupAutoMode);
   const setDollyProgress = useDirectorStore((s) => s.setDollyProgress);
+  const addDollyPoint = useDirectorStore((s) => s.addDollyPoint);
+  const toggleDollyClosed = useDirectorStore((s) => s.toggleDollyClosed);
   const updateOrbit = useDirectorStore((s) => s.updateOrbit);
   const updateCrane = useDirectorStore((s) => s.updateCrane);
   const beginGesture = useDirectorStore((s) => s.beginGesture);
@@ -277,9 +280,22 @@ export const AutomationDeck: React.FC = () => {
                   onPointerUp={() => endGesture(['rig.dollyU'])}
                   onChange={(e) => setDollyProgress(Number(e.target.value))}
                 />
-                <span style={{ fontSize: 10, color: 'var(--muted)' }}>
-                  Drag live in TOUCH/WRITE to record dolly push
-                </span>
+                <div className="row-between" style={{ marginTop: 2 }}>
+                  <button
+                    className="btn subtle"
+                    style={{ fontSize: 10, padding: '2px 6px' }}
+                    onClick={addDollyPoint}
+                  >
+                    <Plus size={10} /> Add Pin ({rig.dolly.points.length})
+                  </button>
+                  <button
+                    className={`btn subtle ${rig.dolly.closed ? 'active' : ''}`}
+                    style={{ fontSize: 10, padding: '2px 6px' }}
+                    onClick={toggleDollyClosed}
+                  >
+                    {rig.dolly.closed ? 'Closed' : 'Open Rail'}
+                  </button>
+                </div>
               </div>
             ) : rig.mode === 'orbit' ? (
               <div className="slider-row">
@@ -297,6 +313,18 @@ export const AutomationDeck: React.FC = () => {
                   onPointerUp={() => endGesture(['rig.orbitAzimuth'])}
                   onChange={(e) => updateOrbit({ azimuthDeg: Number(e.target.value) })}
                 />
+                <label style={{ marginTop: 2 }}>
+                  <span>Radius</span>
+                  <span>{rig.orbit.radiusFt.toFixed(1)} ft</span>
+                </label>
+                <input
+                  type="range"
+                  min={2}
+                  max={18}
+                  step={0.2}
+                  value={rig.orbit.radiusFt}
+                  onChange={(e) => updateOrbit({ radiusFt: Number(e.target.value) })}
+                />
               </div>
             ) : rig.mode === 'crane' ? (
               <div className="slider-row">
@@ -313,6 +341,20 @@ export const AutomationDeck: React.FC = () => {
                   onPointerDown={() => beginGesture(['rig.craneBoom'])}
                   onPointerUp={() => endGesture(['rig.craneBoom'])}
                   onChange={(e) => updateCrane({ boomDeg: Number(e.target.value) })}
+                />
+                <label style={{ marginTop: 2 }}>
+                  <span>Swing</span>
+                  <span>{Math.round(rig.crane.swingDeg)}°</span>
+                </label>
+                <input
+                  type="range"
+                  min={-180}
+                  max={180}
+                  step={1}
+                  value={rig.crane.swingDeg}
+                  onPointerDown={() => beginGesture(['rig.craneSwing'])}
+                  onPointerUp={() => endGesture(['rig.craneSwing'])}
+                  onChange={(e) => updateCrane({ swingDeg: Number(e.target.value) })}
                 />
               </div>
             ) : (

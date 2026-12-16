@@ -8,7 +8,13 @@ import {
   SENSOR_GATES,
   focalLengthToVerticalFovDeg,
 } from '../engine/optics';
-import { buildActorGroup, buildPropGroup, buildRoomGroup } from '../engine/props';
+import {
+  LIGHT_TEMP_HEX,
+  buildActorGroup,
+  buildLightFixtureGroup,
+  buildPropGroup,
+  buildRoomGroup,
+} from '../engine/props';
 
 export interface ExportSceneBundle {
   scene: THREE.Scene;
@@ -50,17 +56,35 @@ export function buildExportScene(state: DirectorSceneSnapshot): ExportSceneBundl
     stageGroup.add(buildPropGroup(prop));
   });
 
+  // Export physical practical light meshes (floor_lamp, practical_bulb) inside metric Stage_Room_And_Set
+  state.lights.forEach((lightItem) => {
+    if (lightItem.kind === 'floor_lamp' || lightItem.kind === 'practical_bulb') {
+      stageGroup.add(buildLightFixtureGroup(lightItem, true));
+    }
+  });
+
   scene.add(stageGroup);
 
-  // Metric Key Light (KHR_lights_punctual)
-  const keyLight = new THREE.PointLight(0xfff4e2, state.keyLight.enabled ? state.keyLight.intensity * 12 : 0, 25);
-  keyLight.name = 'KeyLight_01';
-  keyLight.position.set(
-    state.keyLight.position.x * FT_TO_M,
-    state.keyLight.position.y * FT_TO_M,
-    state.keyLight.position.z * FT_TO_M
-  );
-  scene.add(keyLight);
+  // Metric Studio & Practical Lights (KHR_lights_punctual)
+  state.lights.forEach((lightItem, idx) => {
+    const safeName =
+      lightItem.label.trim().replace(/[^a-zA-Z0-9_-]+/g, '_') || `Light_${idx + 1}`;
+    const colorHex = LIGHT_TEMP_HEX[lightItem.temp];
+    const metricIntensity = lightItem.enabled ? lightItem.intensity * 12 : 0;
+
+    const ptLight = new THREE.PointLight(colorHex, metricIntensity, 25);
+    ptLight.name = `LightSource_${safeName}`;
+    const emitY =
+      lightItem.kind === 'floor_lamp'
+        ? Math.max(2.6, lightItem.position.y) - 0.15
+        : lightItem.position.y;
+    ptLight.position.set(
+      lightItem.position.x * FT_TO_M,
+      emitY * FT_TO_M,
+      lightItem.position.z * FT_TO_M
+    );
+    scene.add(ptLight);
+  });
 
   // Sample camera animation across timeline
   const samples = sampleCameraTimeline(state, state.timeline.fps);

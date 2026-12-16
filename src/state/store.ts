@@ -10,6 +10,8 @@ import type {
   DirectorSceneSnapshot,
   FramingPreset,
   KeyLightState,
+  LightItem,
+  LightKind,
   PropItem,
   PropKind,
   RigMode,
@@ -30,7 +32,7 @@ import {
   trimLane,
 } from '../engine/automation';
 import { getActorEyelineY, solveFramingPreset } from '../engine/optics';
-import { PROP_LABELS } from '../engine/props';
+import { CHARACTER_SWATCHES, LIGHT_KIND_LABELS, PROP_LABELS } from '../engine/props';
 
 const STORAGE_KEY = 'director-stage:v1';
 
@@ -43,14 +45,16 @@ function nextId(prefix: string): string {
 export function createStarterSnapshot(): DirectorSceneSnapshot {
   const actorA: ActorItem = {
     id: 'actor_a',
-    label: 'A',
+    label: 'Actor A',
+    color: CHARACTER_SWATCHES[0],
     position: { x: -2.4, y: 0, z: -2.0 },
     rotationY: Math.PI * 0.42,
     pose: 'standing',
   };
   const actorB: ActorItem = {
     id: 'actor_b',
-    label: 'B',
+    label: 'Actor B',
+    color: CHARACTER_SWATCHES[1],
     position: { x: 2.2, y: 0, z: -1.6 },
     rotationY: -Math.PI * 0.56,
     pose: 'sitting',
@@ -84,24 +88,28 @@ export function createStarterSnapshot(): DirectorSceneSnapshot {
       rotationY: 0.5,
       scale: 1.15,
     },
-    {
-      id: 'prop_lamp_1',
-      kind: 'floor_lamp',
-      label: 'Floor Lamp 1',
-      seed: 3318,
-      position: { x: 6.4, y: 0, z: -5.2 },
-      rotationY: 0,
-      scale: 1,
-    },
   ];
 
-  const keyLight: KeyLightState = {
-    position: { x: 7.5, y: 9.5, z: 6.5 },
-    target: { x: 0, y: 3.2, z: -1.8 },
-    intensity: 2.4,
-    enabled: true,
-    castShadow: true,
-  };
+  const lights: LightItem[] = [
+    {
+      id: 'light_key_1',
+      kind: 'key_light',
+      label: 'Key Light 1',
+      position: { x: 7.5, y: 9.5, z: 6.5 },
+      intensity: 2.2,
+      temp: 'warm',
+      enabled: true,
+    },
+    {
+      id: 'light_lamp_1',
+      kind: 'floor_lamp',
+      label: 'Floor Lamp 1',
+      position: { x: 6.4, y: 5.4, z: -5.2 },
+      intensity: 1.6,
+      temp: 'warm',
+      enabled: true,
+    },
+  ];
 
   const optics: CameraOpticsState = {
     sensor: 'full_frame',
@@ -170,10 +178,89 @@ export function createStarterSnapshot(): DirectorSceneSnapshot {
     takeName: 'Studio_Take_01',
     actors: [actorA, actorB],
     props,
-    keyLight,
+    lights,
+    houseLightIntensity: 0.85,
     optics,
     rig,
     timeline,
+  };
+}
+
+type LegacyProjectInput = Partial<DirectorProjectFile> & {
+  keyLight?: KeyLightState;
+};
+
+/**
+ * Migrates any v1 saved snapshot (with single `keyLight`, dummy `floor_lamp` props, or actors without `color`)
+ * cleanly into the current multi-light + tinted-character snapshot format.
+ */
+export function migrateSnapshot(parsed: LegacyProjectInput): DirectorSceneSnapshot | null {
+  if (!parsed || !Array.isArray(parsed.actors) || !parsed.rig || !parsed.optics) return null;
+  const starter = createStarterSnapshot();
+
+  const actors: ActorItem[] = parsed.actors.map((a, idx) => ({
+    ...a,
+    color: a.color || CHARACTER_SWATCHES[idx % CHARACTER_SWATCHES.length],
+  }));
+
+  let props: PropItem[] = Array.isArray(parsed.props) ? [...parsed.props] : [...starter.props];
+  let lights: LightItem[];
+
+  if (Array.isArray(parsed.lights)) {
+    lights = parsed.lights;
+  } else {
+    lights = [];
+    if (parsed.keyLight) {
+      lights.push({
+        id: 'light_key_1',
+        kind: 'key_light',
+        label: 'Key Light 1',
+        position: { ...parsed.keyLight.position },
+        intensity: parsed.keyLight.intensity ?? 2.2,
+        temp: 'warm',
+        enabled: parsed.keyLight.enabled ?? true,
+      });
+    }
+    const legacyLamps = props.filter((p) => p.kind === 'floor_lamp');
+    props = props.filter((p) => p.kind !== 'floor_lamp');
+    legacyLamps.forEach((lp, idx) => {
+      lights.push({
+        id: `light_lamp_migrated_${idx + 1}`,
+        kind: 'floor_lamp',
+        label: lp.label || `Floor Lamp ${idx + 1}`,
+        position: { x: lp.position.x, y: 5.4, z: lp.position.z },
+        intensity: 1.6,
+        temp: 'warm',
+        enabled: true,
+      });
+    });
+    if (lights.length === 0) lights = starter.lights;
+  }
+
+  return {
+    takeName: parsed.takeName ?? starter.takeName,
+    actors,
+    props,
+    lights,
+    houseLightIntensity:
+      typeof parsed.houseLightIntensity === 'number'
+        ? Math.max(0, Math.min(1.5, parsed.houseLightIntensity))
+        : starter.houseLightIntensity,
+    optics: { ...starter.optics, ...parsed.optics },
+    rig: {
+      ...starter.rig,
+      ...parsed.rig,
+      orbit: { ...starter.rig.orbit, ...parsed.rig.orbit },
+      dolly: { ...starter.rig.dolly, ...parsed.rig.dolly },
+      crane: { ...starter.rig.crane, ...parsed.rig.crane },
+      handheld: { ...starter.rig.handheld, ...parsed.rig.handheld },
+    },
+    timeline: {
+      ...starter.timeline,
+      ...parsed.timeline,
+      playing: false,
+      lanes: { ...createEmptyLanes(), ...(parsed.timeline?.lanes ?? {}) },
+    },
   };
 }
 
@@ -182,33 +269,21 @@ function loadSavedSnapshot(): DirectorSceneSnapshot | null {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<DirectorProjectFile>;
-    if (!parsed || !Array.isArray(parsed.actors) || !parsed.rig || !parsed.optics) return null;
-    const starter = createStarterSnapshot();
-    return {
-      takeName: parsed.takeName ?? starter.takeName,
-      actors: parsed.actors,
-      props: Array.isArray(parsed.props) ? parsed.props : starter.props,
-      keyLight: { ...starter.keyLight, ...parsed.keyLight },
-      optics: { ...starter.optics, ...parsed.optics },
-      rig: {
-        ...starter.rig,
-        ...parsed.rig,
-        orbit: { ...starter.rig.orbit, ...parsed.rig.orbit },
-        dolly: { ...starter.rig.dolly, ...parsed.rig.dolly },
-        crane: { ...starter.rig.crane, ...parsed.rig.crane },
-        handheld: { ...starter.rig.handheld, ...parsed.rig.handheld },
-      },
-      timeline: {
-        ...starter.timeline,
-        ...parsed.timeline,
-        playing: false,
-        lanes: { ...createEmptyLanes(), ...(parsed.timeline?.lanes ?? {}) },
-      },
-    };
+    const parsed = JSON.parse(raw) as LegacyProjectInput;
+    return migrateSnapshot(parsed);
   } catch {
     return null;
   }
+}
+
+function clampFloor(v: number, halfSpan: number): number {
+  return Math.max(-halfSpan + 0.6, Math.min(halfSpan - 0.6, v));
+}
+
+function clampLightY(kind: LightKind, y: number): number {
+  if (kind === 'floor_lamp') return Math.max(2.6, Math.min(10.5, y));
+  if (kind === 'key_light') return Math.max(1.5, Math.min(ROOM_SPEC.heightFt - 0.6, y));
+  return Math.max(0.35, Math.min(ROOM_SPEC.heightFt - 0.6, y));
 }
 
 export interface DirectorStoreState extends DirectorSceneSnapshot {
@@ -226,12 +301,18 @@ export interface DirectorStoreState extends DirectorSceneSnapshot {
   // Stage entities
   spawnActor: () => void;
   spawnProp: (kind: PropKind) => void;
+  spawnLight: (kind: LightKind) => void;
   updateActor: (id: string, patch: Partial<ActorItem>) => void;
   toggleActorPose: (id: string) => void;
+  deleteActor: (id: string) => void;
+  lockCameraToActor: (id: string) => void;
   updateProp: (id: string, patch: Partial<PropItem>) => void;
+  deleteProp: (id: string) => void;
+  updateLight: (id: string, patch: Partial<LightItem>) => void;
+  deleteLight: (id: string) => void;
+  setHouseLightIntensity: (intensity: number) => void;
   duplicateSelected: () => void;
   deleteSelected: () => void;
-  updateKeyLight: (patch: Partial<KeyLightState>) => void;
 
   // Camera Rig & Presets
   setRigMode: (mode: RigMode) => void;
@@ -279,10 +360,6 @@ export interface DirectorStoreState extends DirectorSceneSnapshot {
   exportProjectJson: () => string;
   importProjectJson: (raw: string) => boolean;
   resetStudio: () => void;
-}
-
-function clampFloor(v: number, halfSpan: number): number {
-  return Math.max(-halfSpan + 0.6, Math.min(halfSpan - 0.6, v));
 }
 
 function readLiveLaneValue(state: DirectorStoreState, id: AutomationLaneId): number {
@@ -335,12 +412,19 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
   spawnActor: () =>
     set((s) => {
       const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-      const label = alphabet[s.actors.length % alphabet.length] + (s.actors.length >= 26 ? `${s.actors.length}` : '');
+      const suffix =
+        alphabet[s.actors.length % alphabet.length] +
+        (s.actors.length >= 26 ? `${s.actors.length}` : '');
       const offset = (s.actors.length % 5) * 1.6 - 3.2;
       const actor: ActorItem = {
         id: nextId('actor'),
-        label,
-        position: { x: clampFloor(offset, ROOM_SPEC.widthFt / 2), y: 0, z: clampFloor(1.5, ROOM_SPEC.depthFt / 2) },
+        label: `Actor ${suffix}`,
+        color: CHARACTER_SWATCHES[s.actors.length % CHARACTER_SWATCHES.length],
+        position: {
+          x: clampFloor(offset, ROOM_SPEC.widthFt / 2),
+          y: 0,
+          z: clampFloor(1.5, ROOM_SPEC.depthFt / 2),
+        },
         rotationY: 0,
         pose: 'standing',
       };
@@ -372,6 +456,31 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       return {
         props: [...s.props, prop],
         selected: { kind: 'prop', id: prop.id },
+      };
+    }),
+
+  spawnLight: (kind) =>
+    set((s) => {
+      const count = s.lights.filter((l) => l.kind === kind).length + 1;
+      const angle = (s.lights.length * 1.35 + 0.6) % (Math.PI * 2);
+      const radius = kind === 'key_light' ? 7.5 : kind === 'floor_lamp' ? 5.2 : 2.6;
+      const defaultY = kind === 'key_light' ? 8.5 : kind === 'floor_lamp' ? 5.4 : 3.0;
+      const light: LightItem = {
+        id: nextId('light'),
+        kind,
+        label: `${LIGHT_KIND_LABELS[kind]} ${count}`,
+        position: {
+          x: clampFloor(Math.cos(angle) * radius, ROOM_SPEC.widthFt / 2),
+          y: defaultY,
+          z: clampFloor(Math.sin(angle) * radius, ROOM_SPEC.depthFt / 2),
+        },
+        intensity: kind === 'key_light' ? 2.2 : 1.5,
+        temp: 'warm',
+        enabled: true,
+      };
+      return {
+        lights: [...s.lights, light],
+        selected: { kind: 'light', id: light.id },
       };
     }),
 
@@ -409,7 +518,9 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
   toggleActorPose: (id) =>
     set((s) => {
       const actors = s.actors.map((a) =>
-        a.id === id ? { ...a, pose: a.pose === 'standing' ? ('sitting' as const) : ('standing' as const) } : a
+        a.id === id
+          ? { ...a, pose: a.pose === 'standing' ? ('sitting' as const) : ('standing' as const) }
+          : a
       );
       let rig = s.rig;
       if (s.rig.lockedActorId === id) {
@@ -422,6 +533,34 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
         }
       }
       return { actors, rig };
+    }),
+
+  deleteActor: (id) =>
+    set((s) => ({
+      actors: s.actors.filter((a) => a.id !== id),
+      rig: s.rig.lockedActorId === id ? { ...s.rig, lockedActorId: null } : s.rig,
+      selected: s.selected?.kind === 'actor' && s.selected.id === id ? null : s.selected,
+    })),
+
+  lockCameraToActor: (id) =>
+    set((s) => {
+      if (s.rig.lockedActorId === id) {
+        return { rig: { ...s.rig, lockedActorId: null } };
+      }
+      const targetActor = s.actors.find((a) => a.id === id);
+      if (!targetActor) return s;
+      return {
+        selected: { kind: 'actor', id },
+        rig: {
+          ...s.rig,
+          lockedActorId: id,
+          aimTarget: {
+            x: targetActor.position.x,
+            y: getActorEyelineY(targetActor) - 0.1,
+            z: targetActor.position.z,
+          },
+        },
+      };
     }),
 
   updateProp: (id, patch) =>
@@ -442,6 +581,40 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
           : p
       ),
     })),
+
+  deleteProp: (id) =>
+    set((s) => ({
+      props: s.props.filter((p) => p.id !== id),
+      selected: s.selected?.kind === 'prop' && s.selected.id === id ? null : s.selected,
+    })),
+
+  updateLight: (id, patch) =>
+    set((s) => ({
+      lights: s.lights.map((l) =>
+        l.id === id
+          ? {
+              ...l,
+              ...patch,
+              position: patch.position
+                ? {
+                    x: clampFloor(patch.position.x, ROOM_SPEC.widthFt / 2),
+                    y: clampLightY(l.kind, patch.position.y),
+                    z: clampFloor(patch.position.z, ROOM_SPEC.depthFt / 2),
+                  }
+                : l.position,
+            }
+          : l
+      ),
+    })),
+
+  deleteLight: (id) =>
+    set((s) => ({
+      lights: s.lights.filter((l) => l.id !== id),
+      selected: s.selected?.kind === 'light' && s.selected.id === id ? null : s.selected,
+    })),
+
+  setHouseLightIntensity: (intensity) =>
+    set({ houseLightIntensity: Math.max(0, Math.min(1.5, intensity)) }),
 
   duplicateSelected: () =>
     set((s) => {
@@ -466,11 +639,11 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       if (sel.kind === 'actor') {
         const orig = s.actors.find((a) => a.id === sel.id);
         if (!orig) return s;
-        const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
         const copy: ActorItem = {
           ...orig,
           id: nextId('actor'),
-          label: alphabet[s.actors.length % alphabet.length],
+          label: `${orig.label} 2`,
+          color: CHARACTER_SWATCHES[s.actors.length % CHARACTER_SWATCHES.length],
           position: {
             x: clampFloor(orig.position.x + 2.0, ROOM_SPEC.widthFt / 2),
             y: 0,
@@ -478,6 +651,22 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
           },
         };
         return { actors: [...s.actors, copy], selected: { kind: 'actor', id: copy.id } };
+      }
+      if (sel.kind === 'light') {
+        const orig = s.lights.find((l) => l.id === sel.id);
+        if (!orig) return s;
+        const count = s.lights.filter((l) => l.kind === orig.kind).length + 1;
+        const copy: LightItem = {
+          ...orig,
+          id: nextId('light'),
+          label: `${LIGHT_KIND_LABELS[orig.kind]} ${count}`,
+          position: {
+            x: clampFloor(orig.position.x + 2.0, ROOM_SPEC.widthFt / 2),
+            y: orig.position.y,
+            z: clampFloor(orig.position.z + 1.5, ROOM_SPEC.depthFt / 2),
+          },
+        };
+        return { lights: [...s.lights, copy], selected: { kind: 'light', id: copy.id } };
       }
       return s;
     }),
@@ -500,6 +689,12 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
           selected: null,
         };
       }
+      if (sel.kind === 'light') {
+        return {
+          lights: s.lights.filter((l) => l.id !== sel.id),
+          selected: null,
+        };
+      }
       if (sel.kind === 'dollyPin' && s.rig.dolly.points.length > 2) {
         const idx = sel.index;
         return {
@@ -515,21 +710,6 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       }
       return s;
     }),
-
-  updateKeyLight: (patch) =>
-    set((s) => ({
-      keyLight: {
-        ...s.keyLight,
-        ...patch,
-        position: patch.position
-          ? {
-              x: clampFloor(patch.position.x, ROOM_SPEC.widthFt / 2),
-              y: Math.max(2, Math.min(ROOM_SPEC.heightFt - 0.8, patch.position.y)),
-              z: clampFloor(patch.position.z, ROOM_SPEC.depthFt / 2),
-            }
-          : s.keyLight.position,
-      },
-    })),
 
   setRigMode: (mode) => set((s) => ({ rig: { ...s.rig, mode } })),
 
@@ -815,14 +995,12 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       const nextLanes = { ...s.timeline.lanes };
       const writingLanes = new Set<AutomationLaneId>();
 
-      // Record any lanes armed in WRITE mode or actively touched in TOUCH mode
       (Object.keys(nextLanes) as AutomationLaneId[]).forEach((id) => {
         const lane = nextLanes[id];
         const mode = resolveLaneMode(s.timeline, lane.group);
         const shouldWrite =
           mode === 'write' || (mode === 'touch' && s.activeGestureLanes.has(id));
         if (shouldWrite) {
-          // Only auto-write rig lanes that belong to the active rig mode (avoid polluting unused rig lanes in global WRITE)
           const relevant =
             mode === 'touch' ||
             id.startsWith('aim.') ||
@@ -910,7 +1088,8 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
       takeName: s.takeName,
       actors: s.actors,
       props: s.props,
-      keyLight: s.keyLight,
+      lights: s.lights,
+      houseLightIntensity: s.houseLightIntensity,
       optics: s.optics,
       rig: s.rig,
       timeline: { ...s.timeline, playing: false },
@@ -925,31 +1104,10 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
 
   importProjectJson: (raw) => {
     try {
-      const parsed = JSON.parse(raw) as Partial<DirectorProjectFile>;
-      if (!parsed || !Array.isArray(parsed.actors) || !parsed.rig || !parsed.optics) return false;
-      const starter = createStarterSnapshot();
-      set({
-        takeName: parsed.takeName ?? starter.takeName,
-        actors: parsed.actors,
-        props: Array.isArray(parsed.props) ? parsed.props : starter.props,
-        keyLight: { ...starter.keyLight, ...parsed.keyLight },
-        optics: { ...starter.optics, ...parsed.optics },
-        rig: {
-          ...starter.rig,
-          ...parsed.rig,
-          orbit: { ...starter.rig.orbit, ...parsed.rig.orbit },
-          dolly: { ...starter.rig.dolly, ...parsed.rig.dolly },
-          crane: { ...starter.rig.crane, ...parsed.rig.crane },
-          handheld: { ...starter.rig.handheld, ...parsed.rig.handheld },
-        },
-        timeline: {
-          ...starter.timeline,
-          ...parsed.timeline,
-          playing: false,
-          lanes: { ...createEmptyLanes(), ...(parsed.timeline?.lanes ?? {}) },
-        },
-        selected: null,
-      });
+      const parsed = JSON.parse(raw) as LegacyProjectInput;
+      const migrated = migrateSnapshot(parsed);
+      if (!migrated) return false;
+      set({ ...migrated, selected: null });
       return true;
     } catch {
       return false;
@@ -965,7 +1123,6 @@ export const useDirectorStore = create<DirectorStoreState>((set, get) => ({
   },
 }));
 
-// Debounced auto-save to localStorage
 if (typeof window !== 'undefined' && window.localStorage) {
   let saveTimer: number | null = null;
   useDirectorStore.subscribe((state) => {
