@@ -21,21 +21,43 @@ export type ActorPose = 'standing' | 'sitting';
 export type ActorBoneId =
   | 'hips'
   | 'spine'
+  | 'abdomen'
+  | 'chest'
+  | 'neck'
   | 'head'
+  | 'leftClavicle'
   | 'leftUpperArm'
   | 'leftLowerArm'
   | 'leftHand'
+  | 'rightClavicle'
   | 'rightUpperArm'
   | 'rightLowerArm'
   | 'rightHand'
   | 'leftUpperLeg'
   | 'leftLowerLeg'
+  | 'leftFoot'
   | 'rightUpperLeg'
-  | 'rightLowerLeg';
+  | 'rightLowerLeg'
+  | 'rightFoot';
 
 export type ActorHandProp = 'none' | 'paintbrush_right' | 'paintbrush_left';
 
 export type QuatTuple = [number, number, number, number];
+
+export interface ActorExpressionState {
+  blinkL: number;
+  blinkR: number;
+  eyeX: number;
+  eyeY: number;
+  browL: number;
+  browR: number;
+  browFurrow: number;
+  jawOpen: number;
+  mouthSmile: number;
+  mouthPucker: number;
+  gripL: number;
+  gripR: number;
+}
 
 export interface ActorPoseFrame {
   t: number;
@@ -43,6 +65,7 @@ export interface ActorPoseFrame {
   hipsXOffset?: number;
   hipsZOffset?: number;
   bones: Record<ActorBoneId, QuatTuple>;
+  expression?: ActorExpressionState;
 }
 
 export interface ActorMotionClip {
@@ -59,6 +82,7 @@ export interface MocapSessionState {
   phase: MocapPhase;
   countdownRemaining: number;
   trackingMode: 'none' | 'upper' | 'full';
+  headPrecisionActive?: boolean;
   recordedFramesCount: number;
   error: string | null;
 }

@@ -26,7 +26,7 @@ import {
   type ArticulatedActorRig,
 } from '../engine/actorRig';
 import { evaluateActorPoseAtTime } from '../engine/actorMotion';
-import { getLiveActorPose } from '../engine/livePoseRegistry';
+import { getSmoothedLiveActorPose } from '../engine/livePoseRegistry';
 import {
   appendCameraCaptureSample,
   evaluateSequenceAtTime,
@@ -307,7 +307,7 @@ export class StageViewportEngine {
     this.dioramaCam.lookAt(this.orbitTarget);
   }
 
-  private syncSceneWithStore(): void {
+  private syncSceneWithStore(displayDtSec = 1 / 60): void {
     const state = useDirectorStore.getState();
 
     // Sync Actors (articulated matte-clay rigs + live mocap or timeline playback)
@@ -326,7 +326,7 @@ export class StageViewportEngine {
       entry.rig.group.position.set(actor.position.x, actor.position.y, actor.position.z);
       entry.rig.group.rotation.y = actor.rotationY;
 
-      const livePose = getLiveActorPose(actor.id);
+      const livePose = getSmoothedLiveActorPose(actor.id, displayDtSec);
       const poseFrame =
         livePose ??
         (actor.motionClip && actor.motionClip.frames.length > 0
@@ -697,7 +697,7 @@ export class StageViewportEngine {
     }
     this.wasPlaying = useDirectorStore.getState().timeline.playing;
 
-    this.syncSceneWithStore();
+    this.syncSceneWithStore(dt);
     this.renderFrame();
   };
 

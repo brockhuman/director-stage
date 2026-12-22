@@ -1,12 +1,18 @@
 import type { ActorPose, ActorPoseFrame } from '../types/scene';
-import { MP, PoseFilter, type PoseLandmark } from './poseRetarget';
+import {
+  MP,
+  PoseFilter,
+  extractHeadRotationFromMatrix,
+  type PoseLandmark,
+} from './poseRetarget';
 
 const MEDIAPIPE_WASM_ROOT =
   'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/wasm';
 const POSE_MODEL_URL =
-  'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
+  'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task';
+const FACE_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 
-// Pairs of MediaPipe pose landmarks to render in the compact PiP skeleton overlay
 const UPPER_CONNECTIONS: ReadonlyArray<[number, number]> = [
   [MP.LEFT_SHOULDER, MP.RIGHT_SHOULDER],
   [MP.LEFT_SHOULDER, MP.LEFT_ELBOW],
@@ -53,55 +59,85 @@ interface PoseLandmarkerLike {
     landmarks?: PoseLandmark[][];
     worldLandmarks?: PoseLandmark[][];
   };
-  close?: () => void;
 }
 
-let cachedLandmarkerPromise: Promise<PoseLandmarkerLike> | null = null;
+interface FaceLandmarkerLike {
+  detectForVideo(
+    video: HTMLVideoElement,
+    timestampMs: number
+  ): {
+    facialTransformationMatrixes?: Array<{ data: ArrayLike<number> }>;
+  };
+}
 
-async function getSharedPoseLandmarker(): Promise<PoseLandmarkerLike> {
-  if (!cachedLandmarkerPromise) {
-    cachedLandmarkerPromise = (async () => {
+interface SharedTrackerBundle {
+  pose: PoseLandmarkerLike;
+  face: FaceLandmarkerLike | null;
+}
+
+let cachedBundlePromise: Promise<SharedTrackerBundle> | null = null;
+
+async function createWithFallback<T>(
+  createFn: (delegate: 'GPU' | 'CPU') => Promise<T>
+): Promise<T> {
+  try {
+    return await createFn('GPU');
+  } catch {
+    return await createFn('CPU');
+  }
+}
+
+async function getSharedTrackers(): Promise<SharedTrackerBundle> {
+  if (!cachedBundlePromise) {
+    cachedBundlePromise = (async () => {
       const vision = await import('@mediapipe/tasks-vision');
       const filesetResolver = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_ROOT);
-      try {
-        return await vision.PoseLandmarker.createFromOptions(filesetResolver, {
-          baseOptions: {
-            modelAssetPath: POSE_MODEL_URL,
-            delegate: 'GPU',
-          },
+
+      const posePromise = createWithFallback((delegate) =>
+        vision.PoseLandmarker.createFromOptions(filesetResolver, {
+          baseOptions: { modelAssetPath: POSE_MODEL_URL, delegate },
           runningMode: 'VIDEO',
           numPoses: 1,
           minPoseDetectionConfidence: 0.5,
           minPosePresenceConfidence: 0.5,
           minTrackingConfidence: 0.5,
-        });
-      } catch {
-        // Fallback to CPU delegate if WebGL delegate fails on older GPUs
-        return await vision.PoseLandmarker.createFromOptions(filesetResolver, {
-          baseOptions: {
-            modelAssetPath: POSE_MODEL_URL,
-            delegate: 'CPU',
-          },
+        })
+      );
+
+      // Silent 6-DOF head-matrix assist ONLY (no blendshapes, no facial rendering)
+      const facePromise = createWithFallback((delegate) =>
+        vision.FaceLandmarker.createFromOptions(filesetResolver, {
+          baseOptions: { modelAssetPath: FACE_MODEL_URL, delegate },
           runningMode: 'VIDEO',
-          numPoses: 1,
-          minPoseDetectionConfidence: 0.5,
-          minPosePresenceConfidence: 0.5,
+          numFaces: 1,
+          outputFaceBlendshapes: false,
+          outputFacialTransformationMatrixes: true,
+          minFaceDetectionConfidence: 0.5,
+          minFacePresenceConfidence: 0.5,
           minTrackingConfidence: 0.5,
-        });
-      }
+        })
+      ).catch(() => null);
+
+      const [pose, face] = await Promise.all([posePromise, facePromise]);
+      return { pose, face };
     })().catch((err) => {
-      cachedLandmarkerPromise = null;
+      cachedBundlePromise = null;
       throw err;
     });
   }
-  return cachedLandmarkerPromise;
+  return cachedBundlePromise;
+}
+
+export interface PoseTrackingStatus {
+  trackingMode: 'full' | 'upper';
+  headPrecisionActive: boolean;
 }
 
 export interface WebcamMocapCallbacks {
   getBasePose: () => ActorPose;
   getTimelineTime: () => number;
   onReady: () => void;
-  onPose: (frame: ActorPoseFrame, trackingMode: 'full' | 'upper') => void;
+  onPose: (frame: ActorPoseFrame, status: PoseTrackingStatus) => void;
   onNoPose: () => void;
   onError: (message: string) => void;
 }
@@ -111,9 +147,10 @@ export class WebcamMocapController {
   private overlayCanvas: HTMLCanvasElement;
   private callbacks: WebcamMocapCallbacks;
   private stream: MediaStream | null = null;
-  private landmarker: PoseLandmarkerLike | null = null;
+  private trackers: SharedTrackerBundle | null = null;
   private filter = new PoseFilter();
   private rafId = 0;
+  private rvfcId = 0;
   private lastVideoTime = -1;
   private stopped = false;
 
@@ -131,6 +168,14 @@ export class WebcamMocapController {
     this.filter.setSmoothness(smoothness);
   }
 
+  public calibrateNeutral(): void {
+    this.filter.captureNeutralCalibration();
+  }
+
+  public clearCalibration(): void {
+    this.filter.clearCalibration();
+  }
+
   public async start(): Promise<void> {
     this.stopped = false;
     this.filter.reset();
@@ -141,7 +186,7 @@ export class WebcamMocapController {
     }
 
     try {
-      const [stream, landmarker] = await Promise.all([
+      const [stream, trackers] = await Promise.all([
         navigator.mediaDevices.getUserMedia({
           video: {
             width: { ideal: 640 },
@@ -150,7 +195,7 @@ export class WebcamMocapController {
           },
           audio: false,
         }),
-        getSharedPoseLandmarker(),
+        getSharedTrackers(),
       ]);
 
       if (this.stopped) {
@@ -159,7 +204,7 @@ export class WebcamMocapController {
       }
 
       this.stream = stream;
-      this.landmarker = landmarker;
+      this.trackers = trackers;
       this.video.srcObject = stream;
       this.video.muted = true;
       this.video.playsInline = true;
@@ -171,7 +216,7 @@ export class WebcamMocapController {
       }
 
       this.callbacks.onReady();
-      this.loop();
+      this.scheduleNextFrame();
     } catch (err) {
       if (this.stopped) return;
       const msg =
@@ -185,12 +230,21 @@ export class WebcamMocapController {
     }
   }
 
-  private loop = (): void => {
+  private scheduleNextFrame(): void {
     if (this.stopped) return;
-    this.rafId = requestAnimationFrame(this.loop);
+    if (typeof this.video.requestVideoFrameCallback === 'function') {
+      this.rvfcId = this.video.requestVideoFrameCallback(this.onVideoFrame);
+    } else {
+      this.rafId = requestAnimationFrame(this.onVideoFrame);
+    }
+  }
+
+  private onVideoFrame = (): void => {
+    if (this.stopped) return;
+    this.scheduleNextFrame();
 
     if (
-      !this.landmarker ||
+      !this.trackers ||
       this.video.readyState < 2 ||
       this.video.videoWidth === 0 ||
       this.video.currentTime === this.lastVideoTime
@@ -200,19 +254,33 @@ export class WebcamMocapController {
     this.lastVideoTime = this.video.currentTime;
 
     try {
-      const result = this.landmarker.detectForVideo(this.video, performance.now());
-      const world = result.worldLandmarks?.[0];
-      const image = result.landmarks?.[0];
+      const tStart = performance.now();
+      const poseResult = this.trackers.pose.detectForVideo(this.video, tStart);
+      const world = poseResult.worldLandmarks?.[0];
+      const image = poseResult.landmarks?.[0];
 
       if (world && world.length >= 29) {
+        let headWorldQuat = null;
+        if (this.trackers.face) {
+          const faceResult = this.trackers.face.detectForVideo(this.video, performance.now());
+          const mat = faceResult.facialTransformationMatrixes?.[0]?.data;
+          headWorldQuat = extractHeadRotationFromMatrix(mat);
+        }
+
         const { frame, trackingMode } = this.filter.update(
           world,
           image,
           this.callbacks.getBasePose(),
-          this.callbacks.getTimelineTime()
+          this.callbacks.getTimelineTime(),
+          tStart,
+          headWorldQuat
         );
+
         this.drawSkeleton(image, trackingMode);
-        this.callbacks.onPose(frame, trackingMode);
+        this.callbacks.onPose(frame, {
+          trackingMode,
+          headPrecisionActive: Boolean(headWorldQuat),
+        });
       } else {
         this.clearOverlay();
         this.callbacks.onNoPose();
@@ -248,7 +316,6 @@ export class WebcamMocapController {
 
     if (!imageLandmarks || imageLandmarks.length < 29) return;
 
-    // Mirror X on the preview canvas to match the CSS-mirrored selfie <video>
     const toPt = (idx: number) => ({
       x: (1 - imageLandmarks[idx].x) * w,
       y: imageLandmarks[idx].y * h,
@@ -295,6 +362,10 @@ export class WebcamMocapController {
     this.stopped = true;
     cancelAnimationFrame(this.rafId);
     this.rafId = 0;
+    if (this.rvfcId && typeof this.video.cancelVideoFrameCallback === 'function') {
+      this.video.cancelVideoFrameCallback(this.rvfcId);
+    }
+    this.rvfcId = 0;
     if (this.stream) {
       this.stream.getTracks().forEach((track) => track.stop());
       this.stream = null;

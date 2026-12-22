@@ -2256,3 +2256,36 @@ input[type='range'] {
 .mocap-smooth-row {
   margin-top: 2px;
 }
+
+.mocap-modality-pills {
+  position: absolute;
+  bottom: 5px;
+  left: 5px;
+  display: inline-flex;
+  gap: 4px;
+  pointer-events: none;
+}
+
+.mocap-mod-pill {
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  background: rgba(12, 14, 18, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(155, 163, 176, 0.55);
+}
+
+.mocap-mod-pill.on {
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.6);
+  background: rgba(16, 185, 129, 0.18);
+}
+
+.mocap-autozero-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}

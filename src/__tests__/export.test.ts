@@ -133,9 +133,18 @@ describe('3D Take Export (.glb + Blender .py)', () => {
     };
 
     const bundle = buildExportScene(snap);
-    // 2 camera tracks + 1 hips position track + 13 bone quaternion tracks = 16 tracks
-    expect(bundle.clip.tracks.length).toBe(16);
+    // 2 camera tracks + 1 hips position track + 20 bone quaternion tracks = 23 tracks
+    expect(bundle.clip.tracks.length).toBe(23);
     expect(bundle.clip.tracks.some((tr) => tr.name === 'Actor_A_Joint_hips.position')).toBe(true);
+    expect(
+      bundle.clip.tracks.some((tr) => tr.name === 'Actor_A_Joint_abdomen.quaternion')
+    ).toBe(true);
+    expect(
+      bundle.clip.tracks.some((tr) => tr.name === 'Actor_A_Joint_chest.quaternion')
+    ).toBe(true);
+    expect(
+      bundle.clip.tracks.some((tr) => tr.name === 'Actor_A_Joint_leftClavicle.quaternion')
+    ).toBe(true);
     expect(
       bundle.clip.tracks.some((tr) => tr.name === 'Actor_A_Joint_rightHand.quaternion')
     ).toBe(true);
@@ -146,7 +155,7 @@ describe('3D Take Export (.glb + Blender .py)', () => {
     const jsonChunkLen = view.getUint32(12, true);
     const gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(glb, 20, jsonChunkLen)));
     expect(gltf.animations?.length).toBe(1);
-    expect(gltf.animations[0].channels.length).toBe(16);
+    expect(gltf.animations[0].channels.length).toBe(23);
   });
 
   it('exports edited multi-cam V1/V2 sequence cuts into .glb and Blender .py when monitorMode is edit', () => {

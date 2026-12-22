@@ -22,8 +22,14 @@ export const MocapPanel: React.FC<MocapPanelProps> = ({ actor, onClose }) => {
   const recordBufferRef = useRef<ActorPoseFrame[]>([]);
   const lastRecordedTRef = useRef<number>(-1);
   const sawFullBodyRef = useRef<boolean>(false);
-  const lastTrackingModeRef = useRef<'none' | 'upper' | 'full'>('none');
+  const lastStatusRef = useRef<{
+    trackingMode: 'none' | 'upper' | 'full';
+    headPrecisionActive: boolean;
+  }>({ trackingMode: 'none', headPrecisionActive: false });
   const [smoothness, setSmoothness] = useState(0.45);
+  const [autoZero, setAutoZero] = useState(true);
+  const autoZeroRef = useRef(true);
+  autoZeroRef.current = autoZero;
 
   const mocap = useDirectorStore((s) => s.mocap);
   const timelinePlaying = useDirectorStore((s) => s.timeline.playing);
@@ -98,6 +104,11 @@ export const MocapPanel: React.FC<MocapPanelProps> = ({ actor, onClose }) => {
         setMocapState({ countdownRemaining: remaining });
       } else {
         clearCountdownTimer();
+        if (autoZeroRef.current) {
+          controllerRef.current?.calibrateNeutral();
+        } else {
+          controllerRef.current?.clearCalibration();
+        }
         setMocapState({
           phase: 'recording',
           countdownRemaining: 0,
@@ -137,12 +148,13 @@ export const MocapPanel: React.FC<MocapPanelProps> = ({ actor, onClose }) => {
     const canvas = canvasRef.current;
     if (!video || !canvas) return;
 
-    lastTrackingModeRef.current = 'none';
+    lastStatusRef.current = { trackingMode: 'none', headPrecisionActive: false };
     setMocapState({
       activeActorId: actor.id,
       phase: 'loading',
       countdownRemaining: 0,
       trackingMode: 'none',
+      headPrecisionActive: false,
       recordedFramesCount: 0,
       error: null,
     });
@@ -156,12 +168,19 @@ export const MocapPanel: React.FC<MocapPanelProps> = ({ actor, onClose }) => {
       onReady: () => {
         setMocapState({ phase: 'ready', error: null });
       },
-      onPose: (frame, trackingMode) => {
+      onPose: (frame, status) => {
         setLiveActorPose(actor.id, frame);
 
-        if (lastTrackingModeRef.current !== trackingMode) {
-          lastTrackingModeRef.current = trackingMode;
-          setMocapState({ trackingMode });
+        const prev = lastStatusRef.current;
+        if (
+          prev.trackingMode !== status.trackingMode ||
+          prev.headPrecisionActive !== status.headPrecisionActive
+        ) {
+          lastStatusRef.current = status;
+          setMocapState({
+            trackingMode: status.trackingMode,
+            headPrecisionActive: status.headPrecisionActive,
+          });
         }
 
         const st = useDirectorStore.getState();
@@ -172,7 +191,7 @@ export const MocapPanel: React.FC<MocapPanelProps> = ({ actor, onClose }) => {
             t - lastRecordedTRef.current >= MIN_RECORD_DT
           ) {
             lastRecordedTRef.current = t;
-            if (trackingMode === 'full') sawFullBodyRef.current = true;
+            if (status.trackingMode === 'full') sawFullBodyRef.current = true;
             recordBufferRef.current.push(compactPoseFrame({ ...frame, t }));
             const count = recordBufferRef.current.length;
             if (count === 1 || count % 4 === 0) {
@@ -182,13 +201,19 @@ export const MocapPanel: React.FC<MocapPanelProps> = ({ actor, onClose }) => {
         }
       },
       onNoPose: () => {
-        if (lastTrackingModeRef.current !== 'none') {
-          lastTrackingModeRef.current = 'none';
-          setMocapState({ trackingMode: 'none' });
+        const prev = lastStatusRef.current;
+        if (prev.trackingMode !== 'none' || prev.headPrecisionActive) {
+          lastStatusRef.current = { trackingMode: 'none', headPrecisionActive: false };
+          setMocapState({ trackingMode: 'none', headPrecisionActive: false });
         }
       },
       onError: (message) => {
-        setMocapState({ phase: 'error', error: message, trackingMode: 'none' });
+        setMocapState({
+          phase: 'error',
+          error: message,
+          trackingMode: 'none',
+          headPrecisionActive: false,
+        });
       },
     });
 
@@ -235,6 +260,14 @@ export const MocapPanel: React.FC<MocapPanelProps> = ({ actor, onClose }) => {
         <video ref={videoRef} className="mocap-video" muted playsInline />
         <canvas ref={canvasRef} className="mocap-skeleton-canvas" />
         <span className={badgeClass}>{badgeText}</span>
+        {mocap.phase !== 'loading' && mocap.phase !== 'error' && (
+          <div className="mocap-modality-pills">
+            <span className="mocap-mod-pill on">HEAVY POSE</span>
+            <span className={`mocap-mod-pill ${mocap.headPrecisionActive ? 'on' : ''}`}>
+              HEAD 6DOF
+            </span>
+          </div>
+        )}
       </div>
 
       {mocap.error && <div className="mocap-error-msg">{mocap.error}</div>}
@@ -256,6 +289,21 @@ export const MocapPanel: React.FC<MocapPanelProps> = ({ actor, onClose }) => {
             controllerRef.current?.setSmoothness(v);
           }}
         />
+      </div>
+
+      <div className="mocap-autozero-row">
+        <button
+          className={`hw-mini-btn ${autoZero ? 'active-emerald' : ''}`}
+          style={{ flex: 1, justifyContent: 'center' }}
+          onClick={() => {
+            const next = !autoZero;
+            setAutoZero(next);
+            if (!next) controllerRef.current?.clearCalibration();
+          }}
+          title="Automatically zeroes laptop-webcam head & posture tilt at the end of the 3-2-1 countdown"
+        >
+          Auto-Zero on 3-2-1: {autoZero ? 'ON' : 'OFF'}
+        </button>
       </div>
 
       <div className="mocap-controls-row">

@@ -6,6 +6,8 @@ export interface OneEuroParams {
   dCutoff: number;
 }
 
+export type FilterZone = 'core' | 'head' | 'limb';
+
 /**
  * Maps a user-facing Smoothness slider [0..1] (0 = Crisp 2-inch detail, 0.5 = Balanced, 1 = Silky)
  * into One-Euro Filter parameters.
@@ -19,6 +21,38 @@ export function smoothnessToFilterParams(smoothness: number): OneEuroParams {
     minCutoff,
     beta,
     dCutoff: 1.0,
+  };
+}
+
+/**
+ * Per-zone One-Euro tuning:
+ * - 'core' (hips, spine, abdomen, chest, clavicles): heavier & grounded at rest
+ * - 'head' (neck, head): fast response to micro-nods & glances
+ * - 'limb' (arms, hands, legs, feet): balanced crisp tracking for 2-inch brush strokes
+ */
+export function smoothnessToZoneFilterParams(
+  smoothness: number,
+  zone: FilterZone
+): OneEuroParams {
+  const base = smoothnessToFilterParams(smoothness);
+  if (zone === 'core') {
+    return {
+      minCutoff: base.minCutoff * 0.55,
+      beta: base.beta * 0.65,
+      dCutoff: base.dCutoff,
+    };
+  }
+  if (zone === 'head') {
+    return {
+      minCutoff: base.minCutoff * 1.15,
+      beta: base.beta * 1.55,
+      dCutoff: base.dCutoff,
+    };
+  }
+  return {
+    minCutoff: base.minCutoff,
+    beta: base.beta * 1.25,
+    dCutoff: base.dCutoff,
   };
 }
 

@@ -55,6 +55,7 @@ export const INITIAL_MOCAP_STATE: MocapSessionState = {
   phase: 'idle',
   countdownRemaining: 0,
   trackingMode: 'none',
+  headPrecisionActive: false,
   recordedFramesCount: 0,
   error: null,
 };

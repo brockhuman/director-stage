@@ -1,17 +1,49 @@
 import * as THREE from 'three';
 import type {
   ActorBoneId,
+  ActorExpressionState,
   ActorItem,
   ActorMotionClip,
   ActorPoseFrame,
   QuatTuple,
 } from '../types/scene';
-import { ACTOR_BONE_IDS, getRestPoseFrame } from './actorRig';
+import { ACTOR_BONE_IDS, NEUTRAL_EXPRESSION, getRestPoseFrame } from './actorRig';
 
 const IDENTITY_QUAT: QuatTuple = [0, 0, 0, 1];
+const EXPRESSION_KEYS: ReadonlyArray<keyof ActorExpressionState> = [
+  'blinkL',
+  'blinkR',
+  'eyeX',
+  'eyeY',
+  'browL',
+  'browR',
+  'browFurrow',
+  'jawOpen',
+  'mouthSmile',
+  'mouthPucker',
+  'gripL',
+  'gripR',
+];
 
 function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
+}
+
+function compactExpression(ex: ActorExpressionState): ActorExpressionState {
+  return {
+    blinkL: round3(ex.blinkL),
+    blinkR: round3(ex.blinkR),
+    eyeX: round3(ex.eyeX),
+    eyeY: round3(ex.eyeY),
+    browL: round3(ex.browL),
+    browR: round3(ex.browR),
+    browFurrow: round3(ex.browFurrow),
+    jawOpen: round3(ex.jawOpen),
+    mouthSmile: round3(ex.mouthSmile),
+    mouthPucker: round3(ex.mouthPucker),
+    gripL: round3(ex.gripL),
+    gripR: round3(ex.gripR),
+  };
 }
 
 export function compactPoseFrame(frame: ActorPoseFrame): ActorPoseFrame {
@@ -31,6 +63,9 @@ export function compactPoseFrame(frame: ActorPoseFrame): ActorPoseFrame {
   if (frame.hipsZOffset !== undefined && Math.abs(frame.hipsZOffset) > 0.001) {
     out.hipsZOffset = round3(frame.hipsZOffset);
   }
+  if (frame.expression) {
+    out.expression = compactExpression(frame.expression);
+  }
   return out;
 }
 
@@ -48,9 +83,9 @@ export function interpolatePoseFrames(
   for (const id of ACTOR_BONE_IDS) {
     const ta = a.bones[id] ?? IDENTITY_QUAT;
     const tb = b.bones[id] ?? IDENTITY_QUAT;
-    qa.set(ta[0], ta[1], ta[2], ta[3]);
-    qb.set(tb[0], tb[1], tb[2], tb[3]);
-    qa.slerp(qb, clamped);
+    qa.set(ta[0], ta[1], ta[2], ta[3]).normalize();
+    qb.set(tb[0], tb[1], tb[2], tb[3]).normalize();
+    qa.slerp(qb, clamped).normalize();
     bones[id] = [qa.x, qa.y, qa.z, qa.w];
   }
 
@@ -59,12 +94,23 @@ export function interpolatePoseFrames(
   const az = a.hipsZOffset ?? 0;
   const bz = b.hipsZOffset ?? 0;
 
+  let expression: ActorExpressionState | undefined;
+  if (a.expression || b.expression) {
+    const ea = a.expression ?? NEUTRAL_EXPRESSION;
+    const eb = b.expression ?? NEUTRAL_EXPRESSION;
+    expression = { ...NEUTRAL_EXPRESSION };
+    for (const k of EXPRESSION_KEYS) {
+      expression[k] = ea[k] + (eb[k] - ea[k]) * clamped;
+    }
+  }
+
   return {
     t,
     hipsYOffset: a.hipsYOffset + (b.hipsYOffset - a.hipsYOffset) * clamped,
     hipsXOffset: ax + (bx - ax) * clamped,
     hipsZOffset: az + (bz - az) * clamped,
     bones,
+    ...(expression ? { expression } : {}),
   };
 }
 
@@ -103,7 +149,7 @@ export function evaluateActorPoseAtTime(actor: ActorItem, t: number): ActorPoseF
 }
 
 /**
- * Gaussian-weighted hemisphere-aligned quaternion smoothing pass, preserving endpoints.
+ * Gaussian-weighted hemisphere-aligned quaternion & expression smoothing pass, preserving endpoints.
  */
 export function smoothActorMotionClip(
   clip: ActorMotionClip,
@@ -132,6 +178,22 @@ export function smoothActorMotionClip(
       boneAccum[id] = [0, 0, 0, 0];
     }
 
+    const hasExpr = Boolean(frame.expression);
+    const exprAccum: Record<keyof ActorExpressionState, number> = {
+      blinkL: 0,
+      blinkR: 0,
+      eyeX: 0,
+      eyeY: 0,
+      browL: 0,
+      browR: 0,
+      browFurrow: 0,
+      jawOpen: 0,
+      mouthSmile: 0,
+      mouthPucker: 0,
+      gripL: 0,
+      gripR: 0,
+    };
+
     for (let j = start; j <= end; j++) {
       const dist = j - i;
       const w = Math.exp(-(dist * dist) / (2 * sigma * sigma));
@@ -152,6 +214,13 @@ export function smoothActorMotionClip(
         acc[2] += q[2] * sign * w;
         acc[3] += q[3] * sign * w;
       }
+
+      if (hasExpr) {
+        const ex = f.expression ?? NEUTRAL_EXPRESSION;
+        for (const k of EXPRESSION_KEYS) {
+          exprAccum[k] += ex[k] * w;
+        }
+      }
     }
 
     const bones = {} as Record<ActorBoneId, QuatTuple>;
@@ -161,12 +230,21 @@ export function smoothActorMotionClip(
       bones[id] = [acc[0] / len, acc[1] / len, acc[2] / len, acc[3] / len];
     }
 
+    let expression: ActorExpressionState | undefined;
+    if (hasExpr) {
+      expression = { ...NEUTRAL_EXPRESSION };
+      for (const k of EXPRESSION_KEYS) {
+        expression[k] = exprAccum[k] / sumW;
+      }
+    }
+
     return compactPoseFrame({
       t: frame.t,
       hipsYOffset: sumY / sumW,
       hipsXOffset: sumX / sumW,
       hipsZOffset: sumZ / sumW,
       bones,
+      ...(expression ? { expression } : {}),
     });
   });
 

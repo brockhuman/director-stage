@@ -9,8 +9,11 @@ import {
 } from '../engine/actorRig';
 import {
   MP,
+  PoseFilter,
   detectLowerBodyVisibility,
+  extractHeadRotationFromMatrix,
   retargetLandmarksToPoseFrame,
+  solveArmLocalQuaternions,
   type PoseLandmark,
 } from '../engine/poseRetarget';
 import {
@@ -18,7 +21,17 @@ import {
   evaluateActorPoseAtTime,
   smoothActorMotionClip,
 } from '../engine/actorMotion';
-import { OneEuroQuatFilter, OneEuroScalarFilter, smoothnessToFilterParams } from '../engine/oneEuro';
+import {
+  OneEuroQuatFilter,
+  OneEuroScalarFilter,
+  smoothnessToFilterParams,
+  smoothnessToZoneFilterParams,
+} from '../engine/oneEuro';
+import {
+  clearLiveActorPose,
+  getSmoothedLiveActorPose,
+  setLiveActorPose,
+} from '../engine/livePoseRegistry';
 import { buildPropGroup } from '../engine/props';
 import { createStarterSnapshot, useDirectorStore } from '../state/store';
 import type { ActorMotionClip } from '../types/scene';
@@ -75,7 +88,7 @@ describe('Articulated Clay Rig & Webcam Mocap Retargeting', () => {
     useDirectorStore.getState().resetStudio();
   });
 
-  it('builds all 11 uniquely named joint pivots and preserves Actor_<Name> root naming', () => {
+  it('builds all 20 uniquely named joints on the faceless wooden artist dummy with zero cartoon face meshes', () => {
     const snap = createStarterSnapshot();
     const actor = snap.actors[0];
     const rig = buildArticulatedActorGroup(actor, 0);
@@ -83,11 +96,17 @@ describe('Articulated Clay Rig & Webcam Mocap Retargeting', () => {
     expect(rig.group.name).toBe('Actor_A');
     expect(rig.group.userData.entityKind).toBe('actor');
     expect(rig.group.userData.entityId).toBe(actor.id);
+    expect(ACTOR_BONE_IDS).toHaveLength(20);
 
     for (const boneId of ACTOR_BONE_IDS) {
       expect(rig.bones[boneId]).toBeDefined();
       expect(rig.bones[boneId].name).toBe(`Actor_A_Joint_${boneId}`);
     }
+
+    // Faceless wooden dummy: no eye, brow, or jaw meshes
+    expect(rig.group.getObjectByName('Actor_A_Eye_L')).toBeUndefined();
+    expect(rig.group.getObjectByName('Actor_A_Brow_L')).toBeUndefined();
+    expect(rig.group.getObjectByName('Actor_A_Jaw')).toBeUndefined();
 
     // Applying sitting rest pose lowers hips and bends thighs forward
     applyPoseToActorRig(rig, getRestPoseFrame('sitting'));
@@ -273,5 +292,106 @@ describe('Articulated Clay Rig & Webcam Mocap Retargeting', () => {
     });
     expect(easel.name).toBe('Prop_Easel___Canvas_1');
     expect(easel.children.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it('captures bilateral shoulder shrugs, 3-point humeral arm roll, and 6-DOF head auto-zero calibration', () => {
+    // 1. Bilateral shoulder shrug lifts BOTH clavicles symmetrically when shoulders approach ears
+    const { world, image } = makeNeutralLandmarks(false);
+    const neutral = retargetLandmarksToPoseFrame(world, image, 'sitting', 0, 0);
+    const cal = {
+      neutralNeckLenRatio: neutral.diagnostics.neckLenRatio,
+      neutralEarForwardRatio: neutral.diagnostics.earForwardRatio,
+      neutralShoulderHunchZ: neutral.diagnostics.shoulderHunchZ,
+    };
+
+    // Lift BOTH shoulders up toward ears (-Y in MP world)
+    world[MP.LEFT_SHOULDER] = { ...world[MP.LEFT_SHOULDER], y: -0.56 };
+    world[MP.RIGHT_SHOULDER] = { ...world[MP.RIGHT_SHOULDER], y: -0.56 };
+    const shrugged = retargetLandmarksToPoseFrame(world, image, 'sitting', 0, 0.2, null, cal);
+
+    const eClavL = new THREE.Euler().setFromQuaternion(
+      new THREE.Quaternion(...shrugged.frame.bones.leftClavicle),
+      'YXZ'
+    );
+    const eClavR = new THREE.Euler().setFromQuaternion(
+      new THREE.Quaternion(...shrugged.frame.bones.rightClavicle),
+      'YXZ'
+    );
+    // Left clavicle lifts with +Z, right clavicle lifts with -Z
+    expect(eClavL.z).toBeGreaterThan(0.15);
+    expect(eClavR.z).toBeLessThan(-0.15);
+
+    // 2. 3-point arm plane solver distinguishes elbow tucked vs flared humeral roll
+    const parentQ = new THREE.Quaternion();
+    const sh = new THREE.Vector3(0, 1, 0);
+    const el = new THREE.Vector3(0, 0, 0);
+    const wrFwd = new THREE.Vector3(0, 0, 1);   // forearm straight forward
+    const wrSide = new THREE.Vector3(1, 0, 0);  // forearm across body (+X)
+    const armFwd = solveArmLocalQuaternions(sh, el, wrFwd, parentQ);
+    const armSide = solveArmLocalQuaternions(sh, el, wrSide, parentQ);
+    expect(armFwd.qUpperLocal.angleTo(armSide.qUpperLocal)).toBeGreaterThan(1.0);
+    // Straight arm produces valid unit quaternion without NaNs
+    const armStraight = solveArmLocalQuaternions(sh, el, new THREE.Vector3(0, -1, 0), parentQ);
+    expect(armStraight.qUpperLocal.length()).toBeCloseTo(1, 5);
+
+    // 3. 6-DOF FaceLandmarker head matrix + Auto-Zero calibration zeroes tilted laptop-webcam pitch
+    const tiltedHead = new THREE.Matrix4().makeRotationX(0.35);
+    const headQ = extractHeadRotationFromMatrix(tiltedHead.elements);
+    expect(headQ).not.toBeNull();
+
+    const filter = new PoseFilter(0.2);
+    const neutralPose = makeNeutralLandmarks(false);
+    filter.update(neutralPose.world, neutralPose.image, 'sitting', 0, 1000, headQ);
+    filter.captureNeutralCalibration();
+    let calibrated = filter.update(neutralPose.world, neutralPose.image, 'sitting', 0.5, 1500, headQ).frame;
+    for (let i = 0; i < 20; i++) {
+      calibrated = filter.update(
+        neutralPose.world,
+        neutralPose.image,
+        'sitting',
+        0.5 + i * 0.03,
+        1500 + i * 33,
+        headQ
+      ).frame;
+    }
+    const qHead = new THREE.Quaternion(...calibrated.bones.head);
+    const qNeck = new THREE.Quaternion(...calibrated.bones.neck);
+    const combinedHead = qNeck.multiply(qHead);
+    const euler = new THREE.Euler().setFromQuaternion(combinedHead, 'YXZ');
+    expect(Math.abs(euler.x)).toBeLessThan(0.08);
+  });
+
+  it('applies per-zone One-Euro weights, couples ~10% head turn into chest, and smoothly slerps live 60/120fps poses', () => {
+    // 1. Per-zone One-Euro profiles: heavy core, snappy head
+    const core = smoothnessToZoneFilterParams(0.5, 'core');
+    const limb = smoothnessToZoneFilterParams(0.5, 'limb');
+    const head = smoothnessToZoneFilterParams(0.5, 'head');
+    expect(core.minCutoff).toBeLessThan(limb.minCutoff);
+    expect(limb.minCutoff).toBeLessThan(head.minCutoff);
+    expect(head.beta).toBeGreaterThan(core.beta);
+
+    // 2. ~10% head turn couples into upper chest
+    const { world, image } = makeNeutralLandmarks(false);
+    const turnedHeadQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), 0.7);
+    const res = retargetLandmarksToPoseFrame(world, image, 'sitting', 0, 0, turnedHeadQ);
+    const chestEuler = new THREE.Euler().setFromQuaternion(
+      new THREE.Quaternion(...res.frame.bones.chest),
+      'YXZ'
+    );
+    expect(chestEuler.y).toBeGreaterThan(0.04);
+    expect(chestEuler.y).toBeLessThan(0.15);
+
+    // 3. 60/120fps live pose slerp advances smoothly toward 30fps target
+    const startPose = getRestPoseFrame('standing', 0);
+    const endPose = getRestPoseFrame('sitting', 0.033);
+    setLiveActorPose('test_actor_slerp', startPose);
+    const first = getSmoothedLiveActorPose('test_actor_slerp', 1 / 60);
+    expect(first?.hipsYOffset).toBeCloseTo(0, 4);
+
+    setLiveActorPose('test_actor_slerp', endPose);
+    const mid = getSmoothedLiveActorPose('test_actor_slerp', 1 / 60);
+    expect(mid!.hipsYOffset).toBeLessThan(-0.2);
+    expect(mid!.hipsYOffset).toBeGreaterThan(endPose.hipsYOffset + 0.1);
+    clearLiveActorPose('test_actor_slerp');
   });
 });
